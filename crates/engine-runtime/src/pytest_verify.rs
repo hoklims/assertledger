@@ -410,6 +410,13 @@ def pytest_collectreport(report):
     sys.audit("_assertledger_pytest_ev", "collectreport", report)
 
 
+def pytest_runtest_call(item):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "call_enter", item)
+    outcome = yield
+    sys.audit("_assertledger_pytest_ev", "call_exit", item, outcome)
+
+
 def pytest_runtest_makereport(item, call):
     import sys
     sys.audit("_assertledger_pytest_ev", "makereport_pre", item, call)
@@ -688,6 +695,7 @@ def _install_recorder_hook(
     _ut_teardown = set()
     _ut_testmethod = set()
     _ut_subtest = set()
+    _ut_tpe = set()
     _ut_classes = [getattr(_al_unittest, "TestCase", None), getattr(_al_unittest, "IsolatedAsyncioTestCase", None)]
     for _utc in _ut_classes:
         if _utc is None:
@@ -698,10 +706,15 @@ def _install_recorder_hook(
         _add_fn_code(_ut_teardown, getattr(_utc, "doCleanups", None))
         _add_fn_code(_ut_testmethod, getattr(_utc, "_callTestMethod", None))
         _add_fn_code(_ut_subtest, getattr(_utc, "subTest", None))
+    _ut_case_mod = getattr(_al_unittest, "case", None)
+    _ut_outcome_cls = getattr(_ut_case_mod, "_Outcome", None) if _ut_case_mod is not None else None
+    if _ut_outcome_cls is not None:
+        _add_fn_code(_ut_tpe, getattr(_ut_outcome_cls, "testPartExecutor", None))
     _UNITTEST_SETUP_CODES = frozenset(_ut_setup)
     _UNITTEST_TEARDOWN_CODES = frozenset(_ut_teardown)
     _UNITTEST_TESTMETHOD_CODES = frozenset(_ut_testmethod)
     _UNITTEST_SUBTEST_CODES = frozenset(_ut_subtest)
+    _UNITTEST_TPE_CODES = frozenset(_ut_tpe)
     _REAL_UNITTEST_CASE_TYPE = getattr(_al_unittest, "TestCase", None)
     _REAL_UNITTEST_SKIPTEST = getattr(_al_unittest, "SkipTest", None)
 
@@ -749,17 +762,43 @@ def _install_recorder_hook(
         _REAL_TESTREPORT_TYPE = None
         _REAL_COLLECTREPORT_TYPE = None
 
+    _subtest_ut_dispatch = set()
     try:
         import _pytest.unittest as _al_pu
         _REAL_UNITTEST_ITEM_TYPE = getattr(_al_pu, "TestCaseFunction", None)
+        if _REAL_UNITTEST_ITEM_TYPE is not None:
+            _add_fn_code(_subtest_ut_dispatch, getattr(_REAL_UNITTEST_ITEM_TYPE, "addSubTest", None))
     except Exception:
         _REAL_UNITTEST_ITEM_TYPE = None
+    _SUBTEST_UT_DISPATCH_CODES = frozenset(_subtest_ut_dispatch)
+
+    _subtest_native_dispatch = set()
+    try:
+        import _pytest.subtests as _al_pst
+        _stcm = getattr(_al_pst, "_SubTestContextManager", None)
+        if _stcm is not None:
+            _add_fn_code(_subtest_native_dispatch, getattr(_stcm, "__exit__", None))
+    except Exception:
+        pass
+    _SUBTEST_NATIVE_DISPATCH_CODES = frozenset(_subtest_native_dispatch)
 
     try:
         import _pytest.config as _al_pconf
         _REAL_EXITCODE_TYPE = getattr(_al_pconf, "ExitCode", None)
     except Exception:
         _REAL_EXITCODE_TYPE = None
+
+    try:
+        import _pytest.config.compat as _al_pcc
+        _REAL_HOOKPROXY_TYPE = getattr(_al_pcc, "PathAwareHookProxy", None)
+    except Exception:
+        _REAL_HOOKPROXY_TYPE = None
+
+    try:
+        import pluggy._result as _al_pgr
+        _REAL_RESULT_TYPE = getattr(_al_pgr, "Result", None)
+    except Exception:
+        _REAL_RESULT_TYPE = None
 
     try:
         import _pytest.compat as _al_pcompat
@@ -783,7 +822,10 @@ def _install_recorder_hook(
     _LOCKED_PM_SNAP = [None]
     _COLLECTED_ITEMS = {}
     _PENDING_MAKEREPORT = {}
+    _ACTIVE_CALL_ITEMS = set()
+    _CAPTURED_CALL_EXC = {}
     _SEEN_ITEM_PHASES = set()
+    _EXECUTED_ITEMS = set()
 
     _STATE = {
         "flushed": False,
@@ -964,7 +1006,17 @@ def _install_recorder_hook(
         pm_hook = _raw_attr(pm, "hook", None)
         cfg_hook = _raw_attr(config, "hook", None)
         if cfg_hook is not None and pm_hook is not None and cfg_hook is not pm_hook:
-            return (None, False)
+            is_std_proxy = (
+                _REAL_HOOKPROXY_TYPE is not None
+                and _REAL_TYPE(cfg_hook) is _REAL_HOOKPROXY_TYPE
+                and _raw_attr(cfg_hook, "_hook_relay", None) is pm_hook
+            )
+            if not is_std_proxy:
+                return (None, False)
+            for hname in _CRITICAL_HOOK_NAMES:
+                cached_h = _raw_attr(cfg_hook, hname, _MISSING)
+                if cached_h is not _MISSING and cached_h is not _raw_attr(pm_hook, hname, None):
+                    return (None, False)
         p2h = _raw_attr(pm, "_plugin2hookcallers", None)
         if p2h is not None and _REAL_TYPE(p2h) is not _REAL_DICT:
             return (None, False)
@@ -992,7 +1044,7 @@ def _install_recorder_hook(
                         return (None, False)
                     entries.append((impl, _raw_attr(impl, "plugin", None), fn, code))
                 hook_snaps.append((hname, caller, _REAL_TUPLE(entries)))
-        return ((config, pm, pm_hook, plugin_ids, _REAL_TUPLE(hook_snaps)), True)
+        return ((config, pm, pm_hook, cfg_hook, plugin_ids, _REAL_TUPLE(hook_snaps)), True)
 
     def _verify_plugin_manager_locked():
         locked = _LOCKED_PM_SNAP[0]
@@ -1005,13 +1057,14 @@ def _install_recorder_hook(
             cur[0] is not locked[0]
             or cur[1] is not locked[1]
             or cur[2] is not locked[2]
-            or cur[3] != locked[3]
-            or _REAL_LEN(cur[4]) != _REAL_LEN(locked[4])
+            or cur[3] is not locked[3]
+            or cur[4] != locked[4]
+            or _REAL_LEN(cur[5]) != _REAL_LEN(locked[5])
         ):
             return False
-        for idx in range(_REAL_LEN(locked[4])):
-            lh = locked[4][idx]
-            ch = cur[4][idx]
+        for idx in range(_REAL_LEN(locked[5])):
+            lh = locked[5][idx]
+            ch = cur[5][idx]
             if lh[0] != ch[0] or lh[1] is not ch[1] or _REAL_LEN(lh[2]) != _REAL_LEN(ch[2]):
                 return False
             for j in range(_REAL_LEN(lh[2])):
@@ -1021,7 +1074,150 @@ def _install_recorder_hook(
                     return False
         return True
 
+    def _raw_cls_attr(cls_obj, name):
+        for base in _REAL_TYPE_GETATTR(cls_obj, "__mro__"):
+            bdict = _REAL_TYPE_GETATTR(base, "__dict__")
+            if name in bdict:
+                return bdict[name]
+        return _MISSING
+
+    def _unwrap_callable_parts(raw_val):
+        fn = raw_val
+        inner = _raw_attr(raw_val, "__func__", None)
+        if inner is not None:
+            fn = inner
+        else:
+            fget = _raw_attr(raw_val, "fget", None)
+            if fget is not None:
+                fn = fget
+        code = _raw_attr(fn, "__code__", None)
+        globs = _raw_attr(fn, "__globals__", None)
+        return (fn, code if _REAL_TYPE(code) is _REAL_CODE_TYPE else None, globs if _REAL_TYPE(globs) is _REAL_DICT else None)
+
+    _FRAMEWORK_MOD_SNAPSHOT = []
+    _FRAMEWORK_ATTR_SNAPSHOT = []
+
+    def _snap_target(container, is_cls, attr_names):
+        if container is None:
+            return
+        for aname in attr_names:
+            raw_v = _raw_cls_attr(container, aname) if is_cls else _raw_attr(container, aname, _MISSING)
+            if raw_v is _MISSING:
+                continue
+            fn, code, globs = _unwrap_callable_parts(raw_v)
+            _FRAMEWORK_ATTR_SNAPSHOT.append((container, is_cls, aname, raw_v, fn, code, globs))
+
+    def _snap_module(mod_name, mod_attrs, class_specs):
+        try:
+            mod = __import__(mod_name, fromlist=["*"])
+        except Exception:
+            return
+        if _REAL_DICT_GET(_al_sys.modules, mod_name, None) is mod:
+            _FRAMEWORK_MOD_SNAPSHOT.append((mod_name, mod))
+        _snap_target(mod, False, mod_attrs)
+        for cls_name, cls_attrs in class_specs:
+            cls_obj = _raw_attr(mod, cls_name, None)
+            if cls_obj is not None and (_REAL_TYPE(cls_obj) is _REAL_TYPE or _REAL_TYPE in _REAL_TYPE_GETATTR(_REAL_TYPE(cls_obj), "__mro__")):
+                _snap_target(cls_obj, True, cls_attrs)
+
+    _snap_module(
+        "_pytest.runner",
+        ("call_and_report", "call_runtest_hook", "runtestprotocol", "pytest_runtest_protocol", "pytest_runtest_setup", "pytest_runtest_call", "pytest_runtest_teardown", "pytest_runtest_makereport", "CallInfo"),
+        [("CallInfo", ("from_call", "__init__", "result", "excinfo"))],
+    )
+    _snap_module(
+        "_pytest._code.code",
+        ("ExceptionInfo",),
+        [("ExceptionInfo", ("from_current", "from_exception", "from_exc_info", "__init__", "value", "type", "tb", "traceback"))],
+    )
+    _snap_module(
+        "_pytest.reports",
+        ("TestReport", "CollectReport"),
+        [("TestReport", ("from_item_and_call", "__init__")), ("CollectReport", ("__init__",))],
+    )
+    _snap_module(
+        "_pytest.main",
+        ("wrap_session", "_main", "pytest_runtestloop", "Session"),
+        [("Session", ("perform_collect",))],
+    )
+    _snap_module(
+        "_pytest.python",
+        ("pytest_pyfunc_call", "Function"),
+        [("Function", ("runtest",))],
+    )
+    _snap_module(
+        "_pytest.unittest",
+        ("pytest_runtest_makereport", "TestCaseFunction"),
+        [("TestCaseFunction", ("runtest", "_addexcinfo", "addFailure", "addError", "addSubTest", "addSkip"))],
+    )
+    _snap_module(
+        "_pytest.subtests",
+        ("Subtests", "_SubTestContextManager", "SubtestReport"),
+        [("Subtests", ("test",)), ("_SubTestContextManager", ("__enter__", "__exit__")), ("SubtestReport", ("_new",))],
+    )
+    _snap_module(
+        "_pytest.outcomes",
+        ("fail", "skip", "xfail", "exit", "Failed", "Skipped", "XFailed", "Exit"),
+        [],
+    )
+    _snap_module(
+        "pluggy._callers",
+        ("_multicall", "run_old_style_hookwrapper"),
+        [],
+    )
+    _snap_module(
+        "pluggy._execution",
+        ("_multicall", "run_old_style_hookwrapper"),
+        [],
+    )
+    _snap_module(
+        "pluggy._result",
+        ("Result",),
+        [("Result", ("__init__", "from_call", "get_result", "force_result", "force_exception"))],
+    )
+    _snap_module(
+        "pluggy._hooks",
+        ("HookCaller",),
+        [("HookCaller", ("__call__", "_hookexec"))],
+    )
+    _snap_module(
+        "pluggy._manager",
+        ("PluginManager",),
+        [("PluginManager", ("register", "unregister", "_hookexec"))],
+    )
+    _snap_module(
+        "unittest.case",
+        ("TestCase", "_Outcome"),
+        [
+            ("TestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup", "doCleanups", "subTest", "assertEqual", "_baseAssertEqual", "fail")),
+            ("_Outcome", ("testPartExecutor",)),
+        ],
+    )
+    _snap_module(
+        "unittest.async_case",
+        ("IsolatedAsyncioTestCase",),
+        [("IsolatedAsyncioTestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup"))],
+    )
+    _FRAMEWORK_MOD_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_MOD_SNAPSHOT)
+    _FRAMEWORK_ATTR_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_ATTR_SNAPSHOT)
+
+    def _verify_framework_integrity():
+        for mod_name, orig_mod in _FRAMEWORK_MOD_SNAPSHOT:
+            if _REAL_DICT_GET(_al_sys.modules, mod_name, None) is not orig_mod:
+                return False
+        for container, is_cls, aname, orig_raw, orig_fn, orig_code, orig_globs in _FRAMEWORK_ATTR_SNAPSHOT:
+            cur_raw = _raw_cls_attr(container, aname) if is_cls else _raw_attr(container, aname, _MISSING)
+            if cur_raw is not orig_raw:
+                return False
+            if orig_code is not None or orig_globs is not None:
+                cur_fn, cur_code, cur_globs = _unwrap_callable_parts(cur_raw)
+                if cur_fn is not orig_fn or cur_code is not orig_code or cur_globs is not orig_globs:
+                    return False
+        return True
+
     def _check_runtime_integrity():
+        if not _verify_framework_integrity():
+            _STATE["tampered"] = True
         if _raw_attr(_al_builtins, "AssertionError", None) is not _REAL_ASSERTION_ERROR:
             _STATE["tampered"] = True
         if _REAL_DICT_GET(_al_sys.modules, "builtins", None) is not _al_builtins:
@@ -1195,9 +1391,9 @@ def _install_recorder_hook(
             return (None, None, None, False)
         return (et, ev, tb, True)
 
-    def _analyze_call_traceback(tb, exc_val, is_real_assert, is_real_failed, is_unittest_item, ut_method_codes):
+    def _analyze_call_traceback(tb, exc_val, is_real_assert, is_real_failed, is_unittest_item, ut_method_codes, subtest_verified=False):
         if tb is None:
-            return (None, "unittest_setup" if is_unittest_item else "call", False)
+            return (None, "unittest_setup" if is_unittest_item and not subtest_verified else "call", False)
         if _REAL_TYPE(tb) is not _REAL_TRACEBACK_TYPE:
             return (None, "call", True)
 
@@ -1260,7 +1456,7 @@ def _install_recorder_hook(
             return (None, "unittest_setup", False)
         if saw_ut_teardown:
             return (None, "unittest_teardown", False)
-        if is_unittest_item and not (saw_ut_testmethod or (saw_ut_subtest and saw_item_method)):
+        if is_unittest_item and not (subtest_verified or saw_ut_testmethod or (saw_ut_subtest and saw_item_method)):
             return (None, "unittest_setup", False)
 
         if not (is_real_assert or is_real_failed):
@@ -1292,6 +1488,9 @@ def _install_recorder_hook(
         if _REAL_TYPE(longrepr) is _REAL_STR:
             parts.append(longrepr)
         elif longrepr is not None:
+            inner_lr = _raw_attr(longrepr, "longrepr", None)
+            if _REAL_TYPE(inner_lr) is _REAL_STR and inner_lr:
+                parts.append(inner_lr)
             crash = _raw_attr(longrepr, "reprcrash", None)
             if crash is not None:
                 cmsg = _raw_attr(crash, "message", "")
@@ -1348,7 +1547,7 @@ def _install_recorder_hook(
 
     allowed_emit_code_box[0] = _emit_flush.__code__
 
-    def _handle_plugin_event(args):
+    def _handle_plugin_event(args, subtest_kind=None, active_call_item=None):
         kind = args[0] if args else ""
         if kind == "plugin_registered":
             _check_runtime_integrity()
@@ -1440,6 +1639,55 @@ def _install_recorder_hook(
                     }
                 )
             return
+        if kind == "call_enter":
+            _check_runtime_integrity()
+            if not _verify_plugin_manager_locked():
+                _STATE["tampered"] = True
+                return
+            item = args[1]
+            item_id = _REAL_ID(item)
+            meta = _COLLECTED_ITEMS.get(item_id)
+            if meta is None or meta[0] is not item:
+                _STATE["tampered"] = True
+                return
+            if item_id in _ACTIVE_CALL_ITEMS or item_id in _CAPTURED_CALL_EXC:
+                _STATE["tampered"] = True
+                return
+            _ACTIVE_CALL_ITEMS.add(item_id)
+            return
+        if kind == "call_exit":
+            _check_runtime_integrity()
+            if not _verify_plugin_manager_locked():
+                _STATE["tampered"] = True
+                return
+            item, outcome = args[1], args[2]
+            item_id = _REAL_ID(item)
+            meta = _COLLECTED_ITEMS.get(item_id)
+            if meta is None or meta[0] is not item or item_id not in _ACTIVE_CALL_ITEMS:
+                _STATE["tampered"] = True
+                return
+            _ACTIVE_CALL_ITEMS.discard(item_id)
+            if _REAL_RESULT_TYPE is not None and _REAL_TYPE(outcome) is not _REAL_RESULT_TYPE:
+                _STATE["tampered"] = True
+                return
+            cap_exc = _raw_attr(outcome, "_exception", None)
+            if cap_exc is not None and not _is_subclass_type(_REAL_TYPE(cap_exc), _REAL_BASE_EXCEPTION):
+                _STATE["tampered"] = True
+                return
+            is_ut = meta[3]
+            if cap_exc is None and is_ut:
+                ut_list = _raw_attr(item, "_excinfo", None)
+                if _REAL_TYPE(ut_list) is _REAL_LIST and _REAL_LEN(ut_list) > 0:
+                    _u_et, u_ev, _u_tb, u_ok = _extract_excinfo_raw(ut_list[0])
+                    if not u_ok:
+                        _STATE["tampered"] = True
+                        return
+                    cap_exc = u_ev
+                elif ut_list is not None and _REAL_TYPE(ut_list) is not _REAL_LIST:
+                    _STATE["tampered"] = True
+                    return
+            _CAPTURED_CALL_EXC[item_id] = cap_exc
+            return
         if kind == "makereport_pre":
             _check_runtime_integrity()
             if not _verify_plugin_manager_locked():
@@ -1447,6 +1695,9 @@ def _install_recorder_hook(
                 return
             item, call = args[1], args[2]
             if _raw_attr(item, "ihook", _MISSING) is not _MISSING:
+                _STATE["tampered"] = True
+                return
+            if subtest_kind is not None and active_call_item is not None and item is not active_call_item:
                 _STATE["tampered"] = True
                 return
             item_id = _REAL_ID(item)
@@ -1461,14 +1712,24 @@ def _install_recorder_hook(
             if _REAL_TYPE(when) is not _REAL_STR:
                 _STATE["tampered"] = True
                 return
-            phase_key = (item_id, when)
-            if phase_key in _SEEN_ITEM_PHASES or phase_key in _PENDING_MAKEREPORT:
-                _STATE["tampered"] = True
-                return
+            if subtest_kind is not None:
+                if when != "call":
+                    _STATE["tampered"] = True
+                    return
+                call_id = _REAL_ID(call)
+                phase_key = (item_id, when, call_id)
+                if phase_key in _PENDING_MAKEREPORT:
+                    _STATE["tampered"] = True
+                    return
+            else:
+                phase_key = (item_id, when, None)
+                if (item_id, when) in _SEEN_ITEM_PHASES or phase_key in _PENDING_MAKEREPORT:
+                    _STATE["tampered"] = True
+                    return
             is_ut = meta[3]
             ut_codes = meta[4]
             eff_exc = _raw_attr(call, "excinfo", None)
-            if eff_exc is None and is_ut:
+            if eff_exc is None and is_ut and subtest_kind is None:
                 ut_list = _raw_attr(item, "_excinfo", None)
                 if _REAL_TYPE(ut_list) is _REAL_LIST and _REAL_LEN(ut_list) > 0:
                     eff_exc = ut_list[0]
@@ -1479,6 +1740,17 @@ def _install_recorder_hook(
             if not exc_ok:
                 _STATE["tampered"] = True
                 return
+            if when == "call" and subtest_kind is None:
+                if _REAL_CALLINFO_TYPE is not None:
+                    cap_exc = _CAPTURED_CALL_EXC.pop(item_id, _MISSING)
+                    if cap_exc is _MISSING or exc_val is not cap_exc:
+                        _STATE["tampered"] = True
+                        return
+                elif item_id in _CAPTURED_CALL_EXC:
+                    cap_exc = _CAPTURED_CALL_EXC.pop(item_id, _MISSING)
+                    if exc_val is not cap_exc:
+                        _STATE["tampered"] = True
+                        return
             et_actual = _REAL_TYPE(exc_val) if exc_val is not None else exc_type
             is_exit = (
                 _REAL_PYTEST_EXIT is not None
@@ -1512,16 +1784,22 @@ def _install_recorder_hook(
             frame = None
             lifecycle = when
             if when == "call" and eff_exc is not None and not is_skip_or_xfail:
-                frame, lifecycle, tb_tampered = _analyze_call_traceback(
-                    raw_tb,
-                    exc_val,
-                    is_real_assert,
-                    is_real_failed,
-                    is_ut,
-                    ut_codes,
-                )
-                if tb_tampered:
-                    _STATE["tampered"] = True
+                if subtest_kind == "subtest_ut_setup":
+                    lifecycle = "unittest_setup"
+                elif subtest_kind == "subtest_ut_teardown":
+                    lifecycle = "unittest_teardown"
+                else:
+                    frame, lifecycle, tb_tampered = _analyze_call_traceback(
+                        raw_tb,
+                        exc_val,
+                        is_real_assert,
+                        is_real_failed,
+                        is_ut,
+                        ut_codes,
+                        subtest_verified=(subtest_kind == "subtest_call"),
+                    )
+                    if tb_tampered:
+                        _STATE["tampered"] = True
             _PENDING_MAKEREPORT[phase_key] = (
                 eff_exc,
                 exc_type,
@@ -1543,6 +1821,9 @@ def _install_recorder_hook(
                 _STATE["tampered"] = True
                 return
             item, call, report = args[1], args[2], args[3]
+            if subtest_kind is not None and active_call_item is not None and item is not active_call_item:
+                _STATE["tampered"] = True
+                return
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item:
@@ -1558,12 +1839,23 @@ def _install_recorder_hook(
             if _REAL_TYPE(when) is not _REAL_STR:
                 _STATE["tampered"] = True
                 return
-            phase_key = (item_id, when)
-            snap = _PENDING_MAKEREPORT.pop(phase_key, None)
-            if snap is None or phase_key in _SEEN_ITEM_PHASES:
-                _STATE["tampered"] = True
-                return
-            _SEEN_ITEM_PHASES.add(phase_key)
+            if subtest_kind is not None:
+                if when != "call":
+                    _STATE["tampered"] = True
+                    return
+                call_id = _REAL_ID(call)
+                phase_key = (item_id, when, call_id)
+                snap = _PENDING_MAKEREPORT.pop(phase_key, None)
+                if snap is None:
+                    _STATE["tampered"] = True
+                    return
+            else:
+                phase_key = (item_id, when, None)
+                snap = _PENDING_MAKEREPORT.pop(phase_key, None)
+                if snap is None or (item_id, when) in _SEEN_ITEM_PHASES:
+                    _STATE["tampered"] = True
+                    return
+                _SEEN_ITEM_PHASES.add((item_id, when))
             (
                 pre_exc,
                 pre_et,
@@ -1649,7 +1941,8 @@ def _install_recorder_hook(
                         }
                     )
                     return
-                if rep_outcome in ("passed", "failed") and fp:
+                if rep_outcome in ("passed", "failed") and fp and item_id not in _EXECUTED_ITEMS:
+                    _EXECUTED_ITEMS.add(item_id)
                     _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
                 if rep_outcome == "failed" and lifecycle == "unittest_teardown":
                     _STATE["teardownErrorCount"] += 1
@@ -1722,48 +2015,56 @@ def _install_recorder_hook(
     _in_rec = [False]
 
     def _verify_multicall_frame(outer):
-        try:
-            fl = _FRAME_LOCALS_GET(outer)
-        except Exception:
-            return True
-        if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
-            return True
-        himpls = _FRAME_LOCALS_GET_KEY(fl, "hook_impls", None)
-        if _REAL_TYPE(himpls) is _REAL_LIST:
-            for impl in himpls:
-                fn = _raw_attr(impl, "function", None)
-                code = _raw_attr(fn, "__code__", None)
-                if code is None:
-                    inner = _raw_attr(fn, "__func__", None)
-                    if inner is not None:
-                        code = _raw_attr(inner, "__code__", None)
-                if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
-                    return False
-                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
-                    return False
-        tdowns = _FRAME_LOCALS_GET_KEY(fl, "teardowns", None)
-        if _REAL_TYPE(tdowns) is _REAL_LIST:
-            for td in tdowns:
-                elems = td if _REAL_TYPE(td) is _REAL_TUPLE else (td,)
-                for el in elems:
-                    if _REAL_TYPE(el) is _REAL_GEN_TYPE:
-                        code = _GEN_CODE_GET(el)
+        cur = outer
+        checked = 0
+        while cur is not None and checked < 2 and _REAL_TYPE(cur) is _REAL_FRAME_TYPE:
+            if direct_dispatcher_codes and _FRAME_CODE_GET(cur) not in direct_dispatcher_codes:
+                break
+            checked += 1
+            try:
+                fl = _FRAME_LOCALS_GET(cur)
+            except Exception:
+                fl = None
+            if fl is not None and _REAL_TYPE(fl) is _FRAME_LOCALS_TYPE:
+                himpls = _FRAME_LOCALS_GET_KEY(fl, "hook_impls", None)
+                if _REAL_TYPE(himpls) is _REAL_LIST:
+                    for impl in himpls:
+                        fn = _raw_attr(impl, "function", None)
+                        code = _raw_attr(fn, "__code__", None)
+                        if code is None:
+                            inner = _raw_attr(fn, "__func__", None)
+                            if inner is not None:
+                                code = _raw_attr(inner, "__code__", None)
+                        if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+                            return False
                         if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
                             return False
-                    else:
-                        fn = _raw_attr(el, "function", None)
-                        if fn is not None:
-                            code = _raw_attr(fn, "__code__", None)
-                            if _REAL_TYPE(code) is _REAL_CODE_TYPE and _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
-                                return False
+                tdowns = _FRAME_LOCALS_GET_KEY(fl, "teardowns", None)
+                if _REAL_TYPE(tdowns) is _REAL_LIST:
+                    for td in tdowns:
+                        elems = td if _REAL_TYPE(td) is _REAL_TUPLE else (td,)
+                        for el in elems:
+                            if _REAL_TYPE(el) is _REAL_GEN_TYPE:
+                                code = _GEN_CODE_GET(el)
+                                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                                    return False
+                            else:
+                                fn = _raw_attr(el, "function", None)
+                                if fn is not None:
+                                    code = _raw_attr(fn, "__code__", None)
+                                    if _REAL_TYPE(code) is _REAL_CODE_TYPE and _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                                        return False
+            cur = _FRAME_BACK_GET(cur)
         return True
 
     def _caller_stack_is_authentic(outer, kind):
         if outer is None or _REAL_TYPE(outer) is not _REAL_FRAME_TYPE:
-            return False
+            return (False, None, None)
         if direct_dispatcher_codes and _FRAME_CODE_GET(outer) not in direct_dispatcher_codes:
-            return False
+            return (False, None, None)
         if kind in (
+            "call_enter",
+            "call_exit",
             "makereport_pre",
             "makereport",
             "sessionfinish",
@@ -1772,28 +2073,77 @@ def _install_recorder_hook(
             "keyboard_interrupt",
         ):
             if not _verify_multicall_frame(outer):
-                return False
+                return (False, None, None)
         req_ancestors = None
-        if kind in ("makereport_pre", "makereport") and makereport_ancestor_codes:
+        if kind in ("call_enter", "call_exit", "makereport_pre", "makereport") and makereport_ancestor_codes:
             req_ancestors = makereport_ancestor_codes
         elif kind == "sessionfinish" and sessionfinish_ancestor_codes:
             req_ancestors = sessionfinish_ancestor_codes
         elif kind == "collection_finish" and collect_ancestor_codes:
             req_ancestors = collect_ancestor_codes
         saw_required = req_ancestors is None
+        subtest_mode = None
+        saw_ut_tpe_above = False
+        saw_ut_subtest_above = False
+        saw_ut_setup_above = False
+        saw_ut_teardown_above = False
+        saw_ut_testmethod_above = False
+        ancestor_call_when = None
+        ancestor_call_item = None
         cur = outer
         hops = 0
         while cur is not None and hops < 256:
             hops += 1
             if _REAL_TYPE(cur) is not _REAL_FRAME_TYPE:
-                return False
+                return (False, None, None)
             code = _FRAME_CODE_GET(cur)
-            if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
-                return False
+            if subtest_mode is None:
+                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                    return (False, None, None)
+                if kind in ("makereport_pre", "makereport"):
+                    if code in _SUBTEST_NATIVE_DISPATCH_CODES:
+                        subtest_mode = "native"
+                    elif code in _SUBTEST_UT_DISPATCH_CODES:
+                        subtest_mode = "unittest"
+            else:
+                if code in _UNITTEST_TPE_CODES:
+                    saw_ut_tpe_above = True
+                if code in _UNITTEST_SUBTEST_CODES:
+                    saw_ut_subtest_above = True
+                if code in _UNITTEST_SETUP_CODES:
+                    saw_ut_setup_above = True
+                if code in _UNITTEST_TEARDOWN_CODES:
+                    saw_ut_teardown_above = True
+                if code in _UNITTEST_TESTMETHOD_CODES:
+                    saw_ut_testmethod_above = True
             if req_ancestors is not None and code in req_ancestors:
                 saw_required = True
+                if subtest_mode is not None and ancestor_call_when is None:
+                    try:
+                        cfl = _FRAME_LOCALS_GET(cur)
+                        if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                            ancestor_call_when = _FRAME_LOCALS_GET_KEY(cfl, "when", None)
+                            ancestor_call_item = _FRAME_LOCALS_GET_KEY(cfl, "item", None)
+                    except Exception:
+                        pass
             cur = _FRAME_BACK_GET(cur)
-        return saw_required
+        if not saw_required:
+            return (False, None, None)
+        if subtest_mode is None:
+            return (True, None, None)
+        if ancestor_call_when != "call":
+            return (False, None, None)
+        if subtest_mode == "unittest":
+            if not (saw_ut_tpe_above and saw_ut_subtest_above):
+                return (False, None, None)
+            if saw_ut_setup_above:
+                return (True, "subtest_ut_setup", ancestor_call_item)
+            if saw_ut_teardown_above:
+                return (True, "subtest_ut_teardown", ancestor_call_item)
+            if not saw_ut_testmethod_above:
+                return (True, "subtest_ut_setup", ancestor_call_item)
+            return (True, "subtest_call", ancestor_call_item)
+        return (True, "subtest_call", ancestor_call_item)
 
     def _recorder_hook(event, args):
         if event != "_assertledger_pytest_ev" or _in_rec[0]:
@@ -1811,10 +2161,11 @@ def _install_recorder_hook(
             if _REAL_TYPE(kind) is not _REAL_STR:
                 _STATE["tampered"] = True
                 return
-            if not _caller_stack_is_authentic(_FRAME_BACK_GET(hook_frame), kind):
+            auth_ok, subtest_kind, active_call_item = _caller_stack_is_authentic(_FRAME_BACK_GET(hook_frame), kind)
+            if not auth_ok:
                 _STATE["tampered"] = True
                 return
-            _handle_plugin_event(args)
+            _handle_plugin_event(args, subtest_kind, active_call_item)
         except BaseException:
             _STATE["tampered"] = True
         finally:
@@ -2089,6 +2440,7 @@ def _bootstrap():
         _add_trusted(_pm)
         _hookimpl = getattr(_pm, "hookimpl", None)
         if _hookimpl is not None:
+            _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_call)
             _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_makereport)
     except Exception:
         pass
@@ -2219,6 +2571,12 @@ def _bootstrap():
     except Exception:
         pass
     try:
+        import pluggy._execution as _pg_exec
+        for _obj in vars(_pg_exec).values():
+            _collect_code(direct_dispatcher_codes, _obj)
+    except Exception:
+        pass
+    try:
         import _pytest.runner as _pr_mod
         _collect_code(makereport_ancestor_codes, getattr(_pr_mod, "call_and_report", None))
     except Exception:
@@ -2245,6 +2603,7 @@ def _bootstrap():
         pytest_sessionstart.__code__,
         pytest_collection_finish.__code__,
         pytest_collectreport.__code__,
+        pytest_runtest_call.__code__,
         pytest_runtest_makereport.__code__,
         pytest_internalerror.__code__,
         pytest_keyboard_interrupt.__code__,

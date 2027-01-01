@@ -135,11 +135,20 @@ impl FileAliases {
 fn is_protected_module_name(name: &str) -> bool {
     let trimmed = name.trim();
     PROTECTED_MODULE_EXACT.contains(&trimmed)
+        || trimmed == "pluggy"
+        || trimmed.starts_with("pluggy.")
         || trimmed.starts_with("_pytest")
         || trimmed.starts_with("pytest.")
         || trimmed.starts_with("unittest.")
         || trimmed.starts_with("builtins.")
         || trimmed.starts_with("_assertledger")
+}
+
+fn is_forbidden_internal_runner_module(mod_path: &str) -> bool {
+    mod_path == "_pytest"
+        || mod_path.starts_with("_pytest.")
+        || mod_path == "pluggy"
+        || mod_path.starts_with("pluggy.")
 }
 
 fn is_protected_dotted_patch_target(target: &str) -> bool {
@@ -226,7 +235,7 @@ fn collect_aliases_and_check_imports(
         let toks = &stmt.tokens;
         match toks.first().map(|t| t.text.as_str()) {
             Some("import") => {
-                if inspect_import_statement(toks, aliases) {
+                if inspect_import_statement(toks, is_conftest, is_candidate, aliases) {
                     return true;
                 }
             }
@@ -242,44 +251,55 @@ fn collect_aliases_and_check_imports(
 }
 
 fn register_module_alias(module_path: &str, bound: &str, aliases: &mut FileAliases) {
-    match module_path {
-        "builtins" => {
-            aliases.builtins_names.insert(bound.to_string());
-        }
-        "pytest" | "_pytest" => {
-            aliases.pytest_names.insert(bound.to_string());
-        }
-        "sys" => {
-            aliases.sys_names.insert(bound.to_string());
-        }
-        "os" => {
-            aliases.os_names.insert(bound.to_string());
-        }
-        "unittest" | "unittest.case" => {
-            aliases.unittest_names.insert(bound.to_string());
-        }
-        "importlib" => {
-            aliases.importlib_names.insert(bound.to_string());
-        }
-        _ => {}
+    if module_path == "builtins" || module_path.starts_with("builtins.") {
+        aliases.builtins_names.insert(bound.to_string());
+    } else if module_path == "pytest"
+        || module_path.starts_with("pytest.")
+        || is_forbidden_internal_runner_module(module_path)
+    {
+        aliases.pytest_names.insert(bound.to_string());
+    } else if module_path == "sys" {
+        aliases.sys_names.insert(bound.to_string());
+    } else if module_path == "os" {
+        aliases.os_names.insert(bound.to_string());
+    } else if module_path == "unittest" || module_path.starts_with("unittest.") {
+        aliases.unittest_names.insert(bound.to_string());
+    } else if module_path == "importlib" || module_path.starts_with("importlib.") {
+        aliases.importlib_names.insert(bound.to_string());
     }
 }
 
 fn read_dotted_module_path(toks: &[PyToken], start: usize) -> (String, usize) {
     let mut path = String::new();
     let mut idx = start;
+    let mut expect_ident = false;
     while let Some(tok) = toks.get(idx) {
-        if tok.kind == PyTokenKind::Ident || tok.text == "." {
+        if tok.text == "." {
+            path.push('.');
+            idx += 1;
+            expect_ident = true;
+            continue;
+        }
+        if tok.kind == PyTokenKind::Ident
+            && !matches!(tok.text.as_str(), "as" | "import")
+            && (path.is_empty() || expect_ident)
+        {
             path.push_str(&tok.text);
             idx += 1;
-        } else {
-            break;
+            expect_ident = false;
+            continue;
         }
+        break;
     }
     (path, idx)
 }
 
-fn inspect_import_statement(toks: &[PyToken], aliases: &mut FileAliases) -> bool {
+fn inspect_import_statement(
+    toks: &[PyToken],
+    is_conftest: bool,
+    is_candidate: bool,
+    aliases: &mut FileAliases,
+) -> bool {
     let mut i = 1usize;
     while i < toks.len() {
         let (mod_path, next_i) = read_dotted_module_path(toks, i);
@@ -291,6 +311,7 @@ fn inspect_import_statement(toks: &[PyToken], aliases: &mut FileAliases) -> bool
             || mod_path.starts_with("_assertledger_pytest_plugin.")
             || mod_path == "_assertledger_pytest_runner"
             || mod_path.starts_with("_assertledger_pytest_runner.")
+            || ((is_conftest || is_candidate) && is_forbidden_internal_runner_module(&mod_path))
         {
             return true;
         }
@@ -333,6 +354,9 @@ fn check_from_import_item(
     if bound == "pytest" || FORBIDDEN_PYTEST_HOOKS.contains(&bound) {
         return true;
     }
+    if is_forbidden_internal_runner_module(mod_path) {
+        aliases.pytest_names.insert(bound.to_string());
+    }
     if mod_path == "sys" && orig == "modules" {
         aliases.sys_modules_names.insert(bound.to_string());
     }
@@ -363,6 +387,7 @@ fn inspect_from_import_statement(
         || mod_path == "_assertledger_pytest_runner"
         || mod_path.starts_with("_assertledger_pytest_runner.")
         || mod_path.starts_with("_pytest.outcomes")
+        || ((is_conftest || is_candidate) && is_forbidden_internal_runner_module(&mod_path))
     {
         return true;
     }

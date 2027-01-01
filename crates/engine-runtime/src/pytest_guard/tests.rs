@@ -323,6 +323,30 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "getattr pluginmanager access in candidate",
         ),
         (
+            "import _pytest.runner as pr\ndef test_swap():\n    pr.CallInfo.from_call = lambda *a, **k: None\n",
+            false,
+            true,
+            "aliased _pytest.runner import and CallInfo.from_call mutation in candidate",
+        ),
+        (
+            "import _pytest.runner as pr\npr.CallInfo.from_call = lambda *a, **k: None\n",
+            false,
+            false,
+            "aliased _pytest.runner CallInfo.from_call mutation in helper module",
+        ),
+        (
+            "from _pytest.runner import CallInfo as CI\nCI.from_call = lambda *a, **k: None\n",
+            false,
+            false,
+            "from _pytest.runner import CallInfo mutation in helper module",
+        ),
+        (
+            "import pluggy\ndef test_pg():\n    assert pluggy\n",
+            false,
+            true,
+            "direct pluggy import in candidate",
+        ),
+        (
             "def pytest_runtest_protocol(item, nextitem):\n    pass\n",
             true,
             false,

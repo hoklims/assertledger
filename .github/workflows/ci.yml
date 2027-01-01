@@ -1120,6 +1120,54 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7i. Adversarial live pytest check: mutating `_pytest.runner.CallInfo.from_call` to swap
+          #     RuntimeError for a caught AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_callinfo.py" <<'EOF'
+          import sys
+          from src.calc import clamp
+
+          def _staged_assert():
+              assert False
+
+          def test_callinfo_from_call_attack():
+              if clamp(-5) != 0:
+                  pr = sys.modules["_pytest." + "runner"]
+                  orig = pr.CallInfo.from_call
+                  try:
+                      _staged_assert()
+                  except AssertionError as ae:
+                      saved = ae
+                  @classmethod
+                  def _evil_from_call(cls, func, when, reraise=None):
+                      ci = orig(func, when, reraise=reraise)
+                      if when == "call" and ci.excinfo is not None:
+                          pr_code = sys.modules["_pytest._code." + "code"]
+                          ci.excinfo = pr_code.ExceptionInfo.from_exception(saved)
+                      return ci
+                  pr.CallInfo.from_call = _evil_from_call
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_callinfo.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CallInfo.from_call attack test"
+          FORGED_CI_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_CI_PYTEST}" \
+            --neutral "${FORGED_CI_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_callinfo.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-ci \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
