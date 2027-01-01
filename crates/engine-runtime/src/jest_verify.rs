@@ -42,11 +42,17 @@ use assertledger_engine::container::{
 };
 use indexmap::IndexMap;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
 const CONTROLLED_META_MAXIMUM_BYTES: usize = 512 * 1024;
+static JEST_HMAC_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const JEST_REPORT_NAME: &str = "jest-report.json";
 const JEST_META_NAME: &str = "jest-meta.json";
@@ -66,10 +72,20 @@ try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } c
 
 /// Controlled CommonJS Jest reporter attached via `--reporters=default --reporters=<path>`.
 const JEST_META_REPORTER_SOURCE: &str = r#""use strict";
-const { writeFileSync } = require("node:fs");
+const { openSync, ftruncateSync, writeSync, closeSync } = require("node:fs");
+const { createHmac, createHash } = require("node:crypto");
 const { types: utilTypes } = require("node:util");
+const stringifyJson = JSON.stringify;
+const bufferFrom = Buffer.from.bind(Buffer);
 const outPath = process.env.ASSERTLEDGER_JEST_META_FILE;
+const hmacKeyHex = process.env.ASSERTLEDGER_JEST_HMAC_KEY;
 delete process.env.ASSERTLEDGER_JEST_META_FILE;
+delete process.env.ASSERTLEDGER_JEST_HMAC_KEY;
+const evidenceKey =
+  typeof hmacKeyHex === "string" && /^[0-9a-f]{64}$/u.test(hmacKeyHex)
+    ? bufferFrom(hmacKeyHex, "hex")
+    : null;
+let outFd = outPath && evidenceKey ? openSync(outPath, "wx", 0o600) : null;
 
 function hasProxyInChain(obj) {
   let cur = obj;
@@ -362,10 +378,20 @@ class AssertLedgerJestReporter {
       : 0;
     const failedTests = [];
     const assertions = Array.isArray(testResult.testResults) ? testResult.testResults : [];
+    let passedTests = 0;
     for (const tc of assertions) {
-      if (!tc || tc.status !== "failed") continue;
+      if (!tc) continue;
+      if (tc.status === "passed") {
+        passedTests++;
+        continue;
+      }
+      if (tc.status !== "failed") continue;
       const details = Array.isArray(tc.failureDetails) ? tc.failureDetails : [];
       const messages = Array.isArray(tc.failureMessages) ? tc.failureMessages : [];
+      const safeMsgs = messages.map((m) => (typeof m === "string" ? m : ""));
+      const failureMessagesDigest = createHash("sha256")
+        .update(safeMsgs.join("\x1f"), "utf8")
+        .digest("hex");
       const allStructured =
         details.length > 0 && details.every((d) => isStructuredAssertionError(d));
       const frameLocations = [];
@@ -391,6 +417,7 @@ class AssertLedgerJestReporter {
         allStructuredAssertions: allStructured,
         allHaveUserFrames: allHaveFrames,
         frameLocations,
+        failureMessagesDigest,
       });
     }
     this.suitesByFile[filePath] = {
@@ -398,6 +425,8 @@ class AssertLedgerJestReporter {
       testExecErrorMessage,
       leaks,
       openHandleCount: suiteOpenHandles,
+      passedTests,
+      totalTests: assertions.length,
       failedTests,
     };
   }
@@ -408,6 +437,7 @@ class AssertLedgerJestReporter {
 
   onRunComplete(_contexts, results) {
     if (results && typeof results === "object") {
+      this.reportSuccess = Boolean(results.success);
       this.wasInterrupted = Boolean(results.wasInterrupted);
       if (typeof results.numRuntimeErrorTestSuites === "number") {
         this.numRuntimeErrorTestSuites = results.numRuntimeErrorTestSuites;
@@ -425,17 +455,23 @@ class AssertLedgerJestReporter {
   }
 
   _flush() {
-    if (outPath) {
-      writeFileSync(
-        outPath,
-        JSON.stringify({
-          reporterRan: true,
-          wasInterrupted: this.wasInterrupted,
-          numRuntimeErrorTestSuites: this.numRuntimeErrorTestSuites,
-          openHandleCount: this.openHandleCount,
-          suitesByFile: this.suitesByFile,
-        })
-      );
+    if (outFd !== null && evidenceKey) {
+      const payload = stringifyJson({
+        reporterRan: true,
+        reportSuccess: Boolean(this.reportSuccess),
+        wasInterrupted: this.wasInterrupted,
+        numRuntimeErrorTestSuites: this.numRuntimeErrorTestSuites,
+        openHandleCount: this.openHandleCount,
+        suitesByFile: this.suitesByFile,
+      });
+      const mac = createHmac("sha256", evidenceKey)
+        .update(payload, "utf8")
+        .digest("hex");
+      const envelope = stringifyJson({ payload, mac });
+      ftruncateSync(outFd, 0);
+      writeSync(outFd, envelope, 0, "utf8");
+      closeSync(outFd);
+      outFd = null;
     }
   }
 }
@@ -483,6 +519,7 @@ struct ReporterFailedTest {
     all_structured_assertions: bool,
     all_have_user_frames: bool,
     frame_locations: Vec<ReporterFrameLocation>,
+    failure_messages_digest: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -491,11 +528,14 @@ struct ReporterSuiteMeta {
     test_exec_error_message: String,
     leaks: bool,
     open_handle_count: u64,
+    passed_tests: u64,
+    total_tests: u64,
     failed_tests: Vec<ReporterFailedTest>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct JestReporterMeta {
+    report_success: bool,
     was_interrupted: bool,
     num_runtime_error_test_suites: u64,
     open_handle_count: u64,
@@ -679,6 +719,194 @@ fn parse_frame_locations(
         .collect()
 }
 
+fn generate_hmac_key() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(now_nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(
+        JEST_HMAC_KEY_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .to_le_bytes(),
+    );
+    for _ in 0..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(JEST_HMAC_KEY_SEQ.fetch_add(1, Ordering::Relaxed));
+        hasher.update(h.finish().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_hex(message: &[u8]) -> String {
+    let digest = Sha256::digest(message);
+    hex_encode(&digest)
+}
+
+fn hmac_sha256_hex(key: &[u8; 32], message: &[u8]) -> String {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for ((ip, op), &k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key.iter()) {
+        *ip ^= k;
+        *op ^= k;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+    hex_encode(&outer_hash)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_signed_jest_meta_envelope(
+    bytes: &[u8],
+    hmac_key: &[u8; 32],
+) -> Result<Value, &'static str> {
+    let envelope: Value = serde_json::from_slice(bytes)
+        .map_err(|_| "jest controlled reporter metadata was invalid")?;
+    let obj = envelope
+        .as_object()
+        .ok_or("jest controlled reporter metadata envelope was not an object")?;
+    let payload_str = obj
+        .get("payload")
+        .and_then(Value::as_str)
+        .ok_or("jest controlled reporter metadata missing signed payload")?;
+    let mac_str = obj
+        .get("mac")
+        .and_then(Value::as_str)
+        .ok_or("jest controlled reporter metadata missing HMAC signature")?;
+    let expected = hmac_sha256_hex(hmac_key, payload_str.as_bytes());
+    if !constant_time_eq_bytes(mac_str.as_bytes(), expected.as_bytes()) {
+        return Err("jest controlled reporter HMAC verification failed");
+    }
+    serde_json::from_str(payload_str)
+        .map_err(|_| "jest controlled reporter signed payload was invalid JSON")
+}
+
+fn verify_suite_assertions_match_meta(
+    assertions: &[Value],
+    suite_meta: &ReporterSuiteMeta,
+) -> bool {
+    if u64::try_from(assertions.len()).ok() != Some(suite_meta.total_tests) {
+        return false;
+    }
+    let mut passed_count = 0u64;
+    let mut failed_idx = 0usize;
+    for tc in assertions {
+        let status = tc.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "passed" {
+            passed_count += 1;
+        } else if status == "failed" {
+            let Some(meta_failed) = suite_meta.failed_tests.get(failed_idx) else {
+                return false;
+            };
+            failed_idx += 1;
+            let msgs: Vec<&str> = tc
+                .get("failureMessages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let digest = sha256_hex(msgs.join("\x1f").as_bytes());
+            if !constant_time_eq_bytes(
+                digest.as_bytes(),
+                meta_failed.failure_messages_digest.as_bytes(),
+            ) {
+                return false;
+            }
+        }
+    }
+    passed_count == suite_meta.passed_tests && failed_idx == suite_meta.failed_tests.len()
+}
+
+fn verify_report_matches_sealed_meta(
+    report: &Value,
+    meta: &JestReporterMeta,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Result<(), &'static str> {
+    if report.get("success").and_then(Value::as_bool) != Some(meta.report_success) {
+        return Err(
+            "jest JSON report diverged from HMAC-authenticated reporter metadata (success)",
+        );
+    }
+    let report_runtime_errs = report
+        .get("numRuntimeErrorTestSuites")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if report_runtime_errs != meta.num_runtime_error_test_suites {
+        return Err(
+            "jest JSON report diverged from HMAC-authenticated reporter metadata (runtime errors)",
+        );
+    }
+    let suites = report
+        .get("testResults")
+        .and_then(Value::as_array)
+        .ok_or("jest JSON report missing testResults array")?;
+    if suites.len() != meta.suites_by_file.len() {
+        return Err(
+            "jest JSON report diverged from HMAC-authenticated reporter metadata (suite count)",
+        );
+    }
+    let mut seen = HashSet::with_capacity(suites.len());
+    for suite in suites {
+        let name = suite
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("jest JSON report suite missing name")?;
+        let key = canonical_rel_key_with_case(name, workspace, case_insensitive);
+        if !seen.insert(key.clone()) {
+            return Err("jest JSON report contained duplicate suite entries");
+        }
+        let Some(suite_meta) = meta.suites_by_file.get(&key) else {
+            return Err("jest JSON report suite missing from HMAC-authenticated reporter metadata");
+        };
+        let assertions = suite
+            .get("assertionResults")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !verify_suite_assertions_match_meta(assertions, suite_meta) {
+            return Err(
+                "jest JSON report diverged from HMAC-authenticated reporter metadata (assertions)",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn parse_suite_meta(
     val: &Value,
     workspace: &Path,
@@ -699,6 +927,8 @@ fn parse_suite_meta(
         .get("openHandleCount")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let passed_tests = obj.get("passedTests").and_then(Value::as_u64).unwrap_or(0);
+    let total_tests = obj.get("totalTests").and_then(Value::as_u64).unwrap_or(0);
     let failed_tests = obj
         .get("failedTests")
         .and_then(Value::as_array)
@@ -718,10 +948,16 @@ fn parse_suite_meta(
                         .and_then(Value::as_array)
                         .map(|farr| parse_frame_locations(farr, workspace, case_insensitive))
                         .unwrap_or_default();
+                    let failure_messages_digest = item
+                        .get("failureMessagesDigest")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     ReporterFailedTest {
                         all_structured_assertions: all_structured,
                         all_have_user_frames: all_frames,
                         frame_locations,
+                        failure_messages_digest,
                     }
                 })
                 .collect()
@@ -732,6 +968,8 @@ fn parse_suite_meta(
         test_exec_error_message,
         leaks,
         open_handle_count,
+        passed_tests,
+        total_tests,
         failed_tests,
     })
 }
@@ -745,6 +983,10 @@ fn parse_jest_reporter_meta_with_case(
     if obj.get("reporterRan").and_then(Value::as_bool) != Some(true) {
         return None;
     }
+    let report_success = obj
+        .get("reportSuccess")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let was_interrupted = obj
         .get("wasInterrupted")
         .and_then(Value::as_bool)
@@ -767,6 +1009,7 @@ fn parse_jest_reporter_meta_with_case(
         }
     }
     Some(JestReporterMeta {
+        report_success,
         was_interrupted,
         num_runtime_error_test_suites,
         open_handle_count,
@@ -849,11 +1092,14 @@ fn build_jest_cli_args(
     normalized_test_files: &[String],
 ) -> Vec<String> {
     // Place `--reporters` (a yargs `array` option in Jest CLI) BEFORE non-array flags so
-    // positional test file paths are never swallowed as custom reporter module names.
+    // positional test file paths are never swallowed as custom reporter module names, and pass
+    // `--forceExit` so Jest terminates PID 1 immediately after writing evidence (closing post-run
+    // timer / background-handle overwrite windows).
     let mut args = vec![
         "--reporters=default".to_string(),
         format!("--reporters={reporter_path}"),
         "--runInBand".to_string(),
+        "--forceExit".to_string(),
         "--no-cache".to_string(),
         "--watchman=false".to_string(),
         "--watchAll=false".to_string(),
@@ -873,6 +1119,7 @@ async fn run_jest_in_container(
     req: &JestVerifyRequest<'_>,
     safe_cfg: Option<&str>,
     normalized_test_files: &[String],
+    hmac_key_hex: &str,
 ) -> Result<JestRunOutput, String> {
     let report_in_container = format!("{CONTAINER_OUT_DIR}/{JEST_REPORT_NAME}");
     let reporter_in_container = format!("{CONTAINER_ASSET_DIRECTORY}/{JEST_REPORTER_ASSET}");
@@ -903,6 +1150,10 @@ async fn run_jest_in_container(
     env.insert(
         "ASSERTLEDGER_JEST_META_FILE".to_string(),
         format!("{CONTAINER_OUT_DIR}/{JEST_META_NAME}"),
+    );
+    env.insert(
+        "ASSERTLEDGER_JEST_HMAC_KEY".to_string(),
+        hmac_key_hex.to_string(),
     );
     let node_opts = format_node_options_require(
         declared_env.get("NODE_OPTIONS").copied(),
@@ -953,6 +1204,7 @@ async fn run_jest_locally(
     safe_cfg: Option<&str>,
     normalized_test_files: &[String],
     canonical_workspace: &Path,
+    hmac_key_hex: &str,
 ) -> Result<JestRunOutput, String> {
     let report_path = req.run_dir.join(JEST_REPORT_NAME);
     let meta_path = req.run_dir.join(JEST_META_NAME);
@@ -1000,6 +1252,10 @@ async fn run_jest_locally(
         "ASSERTLEDGER_JEST_META_FILE".to_string(),
         meta_path.to_string_lossy().into_owned(),
     );
+    env.insert(
+        "ASSERTLEDGER_JEST_HMAC_KEY".to_string(),
+        hmac_key_hex.to_string(),
+    );
     if resolved_exec != "node" {
         let preload_str = preload_path.to_string_lossy();
         let next_opts =
@@ -1044,6 +1300,7 @@ fn load_jest_report_and_meta(
     has_candidate: bool,
     report_workspace: &Path,
     case_insensitive: bool,
+    hmac_key: &[u8; 32],
 ) -> Result<(Value, JestReporterMeta), Box<JestVerifyOutcome>> {
     let proc_res = &run_out.proc_res;
     let report_read_res: Result<Vec<u8>, String> = if is_container {
@@ -1100,17 +1357,17 @@ fn load_jest_report_and_meta(
         read_regular_local_file(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
     };
     let meta = match meta_read_res {
-        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => serde_json::from_slice::<Value>(&b)
-            .ok()
-            .and_then(|v| {
-                parse_jest_reporter_meta_with_case(&v, report_workspace, case_insensitive)
-            })
-            .ok_or_else(|| {
-                Box::new(infra_with_diag(
-                    proc_res,
-                    "jest controlled reporter metadata was invalid",
-                ))
-            })?,
+        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => {
+            let signed_payload = verify_signed_jest_meta_envelope(&b, hmac_key)
+                .map_err(|reason| Box::new(infra_with_diag(proc_res, reason)))?;
+            parse_jest_reporter_meta_with_case(&signed_payload, report_workspace, case_insensitive)
+                .ok_or_else(|| {
+                    Box::new(infra_with_diag(
+                        proc_res,
+                        "jest controlled reporter metadata was invalid",
+                    ))
+                })?
+        }
         _ => {
             return Err(Box::new(infra_with_diag(
                 proc_res,
@@ -1118,6 +1375,8 @@ fn load_jest_report_and_meta(
             )));
         }
     };
+    verify_report_matches_sealed_meta(&report, &meta, report_workspace, case_insensitive)
+        .map_err(|reason| Box::new(infra_with_diag(proc_res, reason)))?;
     Ok((report, meta))
 }
 
@@ -1183,10 +1442,19 @@ pub async fn execute_jest_observation(
     let canonical_workspace = assertledger_engine::common::node_realpath(req.workspace)
         .unwrap_or_else(|_| req.workspace.to_path_buf());
     let is_container = req.container_backend.is_some();
+    let hmac_key = generate_hmac_key();
+    let hmac_key_hex = hex_encode(&hmac_key);
 
     let run_out = match req.container_backend {
         Some(backend) => {
-            run_jest_in_container(backend, req, safe_cfg.as_deref(), &normalized_test_files).await?
+            run_jest_in_container(
+                backend,
+                req,
+                safe_cfg.as_deref(),
+                &normalized_test_files,
+                &hmac_key_hex,
+            )
+            .await?
         }
         None => {
             run_jest_locally(
@@ -1194,6 +1462,7 @@ pub async fn execute_jest_observation(
                 safe_cfg.as_deref(),
                 &normalized_test_files,
                 &canonical_workspace,
+                &hmac_key_hex,
             )
             .await?
         }
@@ -1233,6 +1502,7 @@ pub async fn execute_jest_observation(
         req.has_candidate,
         report_workspace,
         case_insensitive,
+        &hmac_key,
     ) {
         Ok(loaded) => loaded,
         Err(early) => return Ok(*early),
@@ -2158,10 +2428,13 @@ rep.onRunComplete(new Set(), {
         let harness_path = dir.join("harness.cjs");
         std::fs::write(&harness_path, harness).expect("write harness");
 
+        let test_key = generate_hmac_key();
+        let test_key_hex = hex_encode(&test_key);
         let output = std::process::Command::new("node")
             .arg(&harness_path)
             .arg(&dir)
             .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
+            .env("ASSERTLEDGER_JEST_HMAC_KEY", &test_key_hex)
             .current_dir(&dir)
             .output()
             .expect("run node harness");
@@ -2170,8 +2443,9 @@ rep.onRunComplete(new Set(), {
             "node harness failed: stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let raw = std::fs::read_to_string(&out_path).expect("read jest-meta.json");
-        let parsed: Value = serde_json::from_str(&raw).expect("parse jest-meta.json");
+        let raw = std::fs::read(&out_path).expect("read jest-meta.json");
+        let parsed =
+            verify_signed_jest_meta_envelope(&raw, &test_key).expect("verify jest-meta.json HMAC");
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(parsed["reporterRan"], json!(true));
@@ -2336,10 +2610,13 @@ rep.onRunComplete(new Set(), {
 "#;
         let harness_path = dir.join("harness-dcc.cjs");
         std::fs::write(&harness_path, harness).expect("write harness");
+        let test_key = generate_hmac_key();
+        let test_key_hex = hex_encode(&test_key);
         let output = std::process::Command::new("node")
             .arg(&harness_path)
             .arg(&dir)
             .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
+            .env("ASSERTLEDGER_JEST_HMAC_KEY", &test_key_hex)
             .current_dir(&dir)
             .output()
             .expect("run node harness");
@@ -2348,8 +2625,8 @@ rep.onRunComplete(new Set(), {
             "node dcc harness failed: stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let raw = std::fs::read_to_string(&out_path).expect("read jest-meta.json");
-        let parsed: Value = serde_json::from_str(&raw).expect("parse jest-meta.json");
+        let raw = std::fs::read(&out_path).expect("read jest-meta.json");
+        let parsed = verify_signed_jest_meta_envelope(&raw, &test_key).expect("verify dcc HMAC");
         let _ = std::fs::remove_dir_all(&dir);
 
         let suite = parsed["suitesByFile"]
@@ -2581,7 +2858,7 @@ for (const f of files) {
       testExecError: null,
       leaks: false,
       openHandles: [],
-      testResults: [{ status: "failed", failureDetails: [err] }],
+      testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
     });
     continue;
   }
@@ -2601,7 +2878,7 @@ for (const f of files) {
       testExecError: null,
       leaks: false,
       openHandles: [],
-      testResults: [{ status: "failed", failureDetails: [err] }],
+      testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
     });
     continue;
   }
@@ -2622,7 +2899,7 @@ for (const f of files) {
       testExecError: null,
       leaks: false,
       openHandles: [],
-      testResults: [{ status: "failed", failureDetails: [err] }],
+      testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
     });
     continue;
   }
@@ -2641,7 +2918,7 @@ for (const f of files) {
       testExecError: null,
       leaks: false,
       openHandles: [],
-      testResults: [{ status: "failed", failureDetails: [err] }],
+      testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: boom"] }],
     });
     continue;
   }
@@ -2679,12 +2956,13 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
-  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
+  success: !anyFail,
   wasInterrupted: false,
   numRuntimeErrorTestSuites: numRuntimeErr,
   openHandles: [],
@@ -3043,7 +3321,7 @@ for (const f of files) {
         testExecError: null,
         leaks: false,
         openHandles: [],
-        testResults: [{ status: "failed", failureDetails: [err] }],
+        testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
       });
     } else if (src.includes("AFTERALL_CRASH")) {
       numRuntimeErr++;
@@ -3061,7 +3339,7 @@ for (const f of files) {
         testExecError: new Error("afterAll failed"),
         leaks: false,
         openHandles: [],
-        testResults: [{ status: "failed", failureDetails: [err] }],
+        testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
       });
     } else {
       const err = new Error("expect(received).toBe(expected)");
@@ -3078,7 +3356,7 @@ for (const f of files) {
         testExecError: null,
         leaks: false,
         openHandles: [],
-        testResults: [{ status: "failed", failureDetails: [err] }],
+        testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
       });
     }
   } else {
@@ -3099,12 +3377,13 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
-  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
+  success: !anyFail,
   wasInterrupted: false,
   numRuntimeErrorTestSuites: numRuntimeErr,
   openHandles: [],
@@ -3292,7 +3571,7 @@ for (const f of files) {
       testExecError: null,
       leaks: false,
       openHandles: [],
-      testResults: [{ status: "failed", failureDetails: [err] }],
+      testResults: [{ status: "failed", failureDetails: [err], failureMessages: ["Error: expect(received).toBe(expected)"] }],
     });
   } else {
     testResults.push({
@@ -3312,12 +3591,13 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
-  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
+  success: !anyFail,
   wasInterrupted: false,
   numRuntimeErrorTestSuites: 0,
   openHandles: [],
@@ -3520,5 +3800,89 @@ process.exit(anyFail ? 1 : 0);
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jest_hmac_and_report_crosscheck_reject_forged_evidence() {
+        let ws = Path::new("/assertledger/repository");
+        let hmac_key = generate_hmac_key();
+        let other_key = generate_hmac_key();
+        let fail_msg = "Error: expect(received).toBe(expected)";
+        let fail_digest = sha256_hex(fail_msg.as_bytes());
+        let payload = serde_json::to_string(&json!({
+            "reporterRan": true,
+            "reportSuccess": false,
+            "wasInterrupted": false,
+            "numRuntimeErrorTestSuites": 0,
+            "openHandleCount": 0,
+            "suitesByFile": {
+                "/assertledger/repository/tests/regression.test.js": {
+                    "hasTestExecError": false,
+                    "testExecErrorMessage": "",
+                    "leaks": false,
+                    "openHandleCount": 0,
+                    "passedTests": 0,
+                    "totalTests": 1,
+                    "failedTests": [{
+                        "allStructuredAssertions": true,
+                        "allHaveUserFrames": true,
+                        "frameLocations": [{ "file": "/assertledger/repository/tests/regression.test.js", "line": 2, "column": 25 }],
+                        "failureMessagesDigest": fail_digest
+                    }]
+                }
+            }
+        }))
+        .expect("serialize payload");
+        let valid_mac = hmac_sha256_hex(&hmac_key, payload.as_bytes());
+        let signed_bytes = serde_json::to_vec(&json!({ "payload": payload, "mac": valid_mac }))
+            .expect("serialize envelope");
+
+        // 1. Valid HMAC verifies cleanly; unsigned / wrong-key / tampered envelopes fail closed.
+        let verified_val =
+            verify_signed_jest_meta_envelope(&signed_bytes, &hmac_key).expect("valid HMAC");
+        assert!(verify_signed_jest_meta_envelope(&signed_bytes, &other_key).is_err());
+        assert!(verify_signed_jest_meta_envelope(payload.as_bytes(), &hmac_key).is_err());
+        let forged_bytes =
+            serde_json::to_vec(&json!({ "payload": payload, "mac": "0".repeat(64) }))
+                .expect("serialize forged");
+        assert!(verify_signed_jest_meta_envelope(&forged_bytes, &hmac_key).is_err());
+
+        // 2. Matching report passes cross-check; forged failureMessages or flipped success fails closed!
+        let meta = parse_jest_reporter_meta_with_case(&verified_val, ws, false)
+            .expect("parse verified meta");
+        let genuine_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/assertledger/repository/tests/regression.test.js",
+                "status": "failed",
+                "assertionResults": [{ "status": "failed", "failureMessages": [fail_msg] }]
+            }]
+        });
+        assert!(verify_report_matches_sealed_meta(&genuine_report, &meta, ws, false).is_ok());
+
+        let tampered_msg_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/assertledger/repository/tests/regression.test.js",
+                "status": "failed",
+                "assertionResults": [{ "status": "failed", "failureMessages": ["Error: expect(forged).toBe(1)"] }]
+            }]
+        });
+        assert!(verify_report_matches_sealed_meta(&tampered_msg_report, &meta, ws, false).is_err());
+
+        let tampered_status_report = json!({
+            "success": true,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/assertledger/repository/tests/regression.test.js",
+                "status": "passed",
+                "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+            }]
+        });
+        assert!(
+            verify_report_matches_sealed_meta(&tampered_status_report, &meta, ws, false).is_err()
+        );
     }
 }

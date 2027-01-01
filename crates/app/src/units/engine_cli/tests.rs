@@ -1469,6 +1469,11 @@ fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
     )
     .unwrap();
     fs::write(
+        jest_repo.join("tests/test.js"),
+        "test('default test.js', () => expect(3 + 3).toBe(6));\n",
+    )
+    .unwrap();
+    fs::write(
         jest_repo.join("__tests__/helper.js"),
         "module.exports.answer = 42;\n",
     )
@@ -1504,7 +1509,7 @@ fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
     assert_eq!(cfg_val["adapter"]["executable"], "jest");
     assert_eq!(
         cfg_val["adapter"]["baseTestFiles"],
-        json!(["tests/app.test.jsx", "tests/base.test.js"])
+        json!(["tests/app.test.jsx", "tests/base.test.js", "tests/test.js"])
     );
 
     let lock_raw = fs::read_to_string(jest_repo.join(INIT_LOCK_FILE)).expect("read lock");

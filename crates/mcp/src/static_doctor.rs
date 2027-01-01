@@ -332,7 +332,14 @@ fn is_v5_jsx_test_source(file: &str) -> bool {
 }
 
 fn init_jest_test_source(file: &str) -> bool {
-    init_bun_test_source(file)
+    if init_bun_test_source(file) {
+        return true;
+    }
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    stem == "test" && is_js_ts_ext(ext)
 }
 
 fn init_evidence_kind_for_tier(

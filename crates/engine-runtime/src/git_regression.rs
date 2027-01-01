@@ -1469,23 +1469,31 @@ fn package_json_jest_signal(pkg: &serde_json::Map<String, Value>) -> Option<bool
     Some(has_jest)
 }
 
+fn bunfig_has_test_section(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "[test]" || trimmed.starts_with("[test.")
+    })
+}
+
 /// Infers `"jest"` for repositories without `assertledger.config.json` whose root manifest
-/// or `jest.config.*` unambiguously indicates Jest (and not Vitest or Bun).
+/// or `jest.config.*` unambiguously indicates Jest (and not Vitest or Bun test).
 pub fn infer_unambiguous_jest_adapter_from_repo(repository: &Path) -> Option<&'static str> {
-    let has_other_config = [
+    let has_competing_runner_config = [
         "vitest.config.js",
         "vitest.config.cjs",
         "vitest.config.mjs",
         "vitest.config.ts",
         "vitest.config.cts",
         "vitest.config.mts",
-        "bun.lock",
-        "bun.lockb",
-        "bunfig.toml",
     ]
     .iter()
-    .any(|name| repository.join(name).is_file());
-    if has_other_config {
+    .any(|name| repository.join(name).is_file())
+        || bunfig_has_test_section(&repository.join("bunfig.toml"));
+    if has_competing_runner_config {
         return None;
     }
 
@@ -4274,5 +4282,68 @@ mod second {
             configured_js_runner_config(Some(&jest_cfg), "node-test"),
             None
         );
+    }
+
+    #[test]
+    fn infer_unambiguous_jest_adapter_allows_bun_lockfile_and_rejects_competing_runners() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-jest-infer-bun-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Bun as package manager (`bun.lock` + non-test `bunfig.toml`) with Jest config & script -> `Some("jest")`
+        let bun_pm_repo = base.join("bun-pm-jest");
+        std::fs::create_dir_all(&bun_pm_repo).expect("mkdir bun_pm_repo");
+        std::fs::write(bun_pm_repo.join("bun.lock"), "{}\n").expect("write bun.lock");
+        std::fs::write(bun_pm_repo.join("bunfig.toml"), "[install]\nexact = true\n")
+            .expect("write bunfig");
+        std::fs::write(
+            bun_pm_repo.join("jest.config.js"),
+            "module.exports = { testEnvironment: 'node' };\n",
+        )
+        .expect("write jest.config.js");
+        std::fs::write(
+            bun_pm_repo.join("package.json"),
+            r#"{"name":"bun-pm","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"jest"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_pm_repo),
+            Some("jest")
+        );
+
+        // 2. Competing `bunfig.toml` `[test]` section -> `None`
+        let bun_test_cfg_repo = base.join("bun-test-cfg");
+        std::fs::create_dir_all(&bun_test_cfg_repo).expect("mkdir bun_test_cfg_repo");
+        std::fs::write(
+            bun_test_cfg_repo.join("bunfig.toml"),
+            "[test]\ntimeout = 5000\n",
+        )
+        .expect("write bunfig test");
+        std::fs::write(
+            bun_test_cfg_repo.join("package.json"),
+            r#"{"name":"both","devDependencies":{"jest":"^29.7.0"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_test_cfg_repo),
+            None
+        );
+
+        // 3. Competing `scripts.test: "bun test"` -> `None`
+        let bun_script_repo = base.join("bun-script");
+        std::fs::create_dir_all(&bun_script_repo).expect("mkdir bun_script_repo");
+        std::fs::write(
+            bun_script_repo.join("package.json"),
+            r#"{"name":"bun-test-script","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"bun test"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_script_repo),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

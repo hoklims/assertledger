@@ -1456,6 +1456,7 @@ impl<'a> PolicyCtx<'a> {
             if escaped
                 || self.profile.is_assertion_module_subpath_or_query(&spec)
                 || is_dangerous_js_loader_module(&spec)
+                || (self.is_candidate && is_candidate_process_spawn_module(&spec))
             {
                 return true;
             }

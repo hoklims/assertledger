@@ -381,6 +381,11 @@ if (cmd === "start") {{
       process.stderr.write("missing ASSERTLEDGER_JEST_META_FILE\n");
       process.exit(4);
     }}
+    const hmacKeyHex = state.env.ASSERTLEDGER_JEST_HMAC_KEY || "";
+    if (!/^[0-9a-f]{{64}}$/.test(hmacKeyHex)) {{
+      process.stderr.write("missing ASSERTLEDGER_JEST_HMAC_KEY\n");
+      process.exit(4);
+    }}
     const srcCalc = files["repository/src/calc.js"] || "";
     const isBuggy = srcCalc.includes("a - b");
     const cargs = state.containerArgs || [];
@@ -393,6 +398,8 @@ if (cmd === "start") {{
       const isCand = tf.includes("regression");
       if (isCand && isBuggy) {{
         anyFailed = true;
+        const failMsg = "Error: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1";
+        const failDigest = crypto.createHash("sha256").update(failMsg, "utf8").digest("hex");
         testResults.push({{
           name: abs,
           status: "failed",
@@ -400,7 +407,7 @@ if (cmd === "start") {{
           assertionResults: [{{
             fullName: "reg catches bug",
             status: "failed",
-            failureMessages: ["Error: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1"],
+            failureMessages: [failMsg],
           }}],
         }});
         suitesByFile[abs] = {{
@@ -408,10 +415,13 @@ if (cmd === "start") {{
           testExecErrorMessage: "",
           leaks: false,
           openHandleCount: 0,
+          passedTests: 0,
+          totalTests: 1,
           failedTests: [{{
             allStructuredAssertions: true,
             allHaveUserFrames: true,
             frameLocations: [{{ file: abs, line: 3, column: 22 }}],
+            failureMessagesDigest: failDigest,
           }}],
         }};
       }} else {{
@@ -430,20 +440,27 @@ if (cmd === "start") {{
           testExecErrorMessage: "",
           leaks: false,
           openHandleCount: 0,
+          passedTests: 1,
+          totalTests: 1,
           failedTests: [],
         }};
       }}
     }}
     const report = {{ success: !anyFailed, numRuntimeErrorTestSuites: 0, testResults }};
-    const meta = {{
+    const metaPayload = JSON.stringify({{
       reporterRan: true,
+      reportSuccess: !anyFailed,
       wasInterrupted: false,
       numRuntimeErrorTestSuites: 0,
       openHandleCount: 0,
       suitesByFile,
-    }};
+    }});
+    const metaMac = crypto
+      .createHmac("sha256", Buffer.from(hmacKeyHex, "hex"))
+      .update(metaPayload, "utf8")
+      .digest("hex");
     fs.writeFileSync(path.join(STATE_DIR, name + "__out__jest-report.json"), JSON.stringify(report), "utf8");
-    fs.writeFileSync(path.join(STATE_DIR, name + "__out__jest-meta.json"), JSON.stringify(meta), "utf8");
+    fs.writeFileSync(path.join(STATE_DIR, name + "__out__jest-meta.json"), JSON.stringify({{ payload: metaPayload, mac: metaMac }}), "utf8");
     const exitCode = anyFailed ? 1 : 0;
     state.exitCode = exitCode;
     fs.writeFileSync(stateFile, JSON.stringify(state));

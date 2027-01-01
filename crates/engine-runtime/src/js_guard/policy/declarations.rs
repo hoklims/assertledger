@@ -110,6 +110,7 @@ impl<'a> PolicyCtx<'a> {
             return;
         };
         if is_dangerous_js_loader_module(spec)
+            || (self.is_candidate && is_candidate_process_spawn_module(spec))
             || self.profile.is_assertion_module_subpath_or_query(spec)
         {
             self.rejected = true;
@@ -205,6 +206,7 @@ impl<'a> PolicyCtx<'a> {
                     return;
                 };
                 if is_dangerous_js_loader_module(spec)
+                    || (self.is_candidate && is_candidate_process_spawn_module(spec))
                     || self.profile.is_assertion_module_subpath_or_query(spec)
                 {
                     self.rejected = true;
@@ -265,6 +267,7 @@ impl<'a> PolicyCtx<'a> {
             || (reject_process_always && is_process)
             || (self.is_candidate
                 && (is_process
+                    || is_candidate_process_spawn_module(spec)
                     || is_node_deserializer_module(spec)
                     || Self::spec_is_json_file(spec)))
         {

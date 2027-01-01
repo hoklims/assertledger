@@ -698,6 +698,7 @@ pub(super) fn is_error_ctor_name(name: &str) -> bool {
 
 pub(super) fn is_forbidden_candidate_string_key(s: &str) -> bool {
     is_internal_runner_state_name(s)
+        || is_jest_candidate_forbidden_control_str(s)
         || matches!(
             s,
             "eval"
@@ -753,6 +754,26 @@ pub(super) fn is_node_process_module(spec: &str) -> bool {
     matches!(base, "node:process" | "process")
         || base.starts_with("node:process/")
         || base.starts_with("process/")
+}
+
+pub(super) fn is_candidate_process_spawn_module(spec: &str) -> bool {
+    let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+    matches!(
+        base,
+        "node:child_process" | "child_process" | "node:cluster" | "cluster"
+    ) || base.starts_with("node:child_process/")
+        || base.starts_with("child_process/")
+        || base.starts_with("node:cluster/")
+        || base.starts_with("cluster/")
+}
+
+pub(super) fn is_jest_candidate_forbidden_control_str(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("/proc/")
+        || lower == "/proc"
+        || lower.contains("/assertledger/out")
+        || lower.contains("/assertledger/reporter")
+        || lower.contains("assertledger_jest_")
 }
 
 pub(super) fn is_node_deserializer_module(spec: &str) -> bool {

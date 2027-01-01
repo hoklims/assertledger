@@ -32,7 +32,8 @@ impl<'a> PolicyCtx<'a> {
                 && let Some((spec, _)) = static_string_literal(first_arg, self.source)
                 && (self.profile.is_trusted_assertion_module(&spec)
                     || self.profile.is_assertion_module_subpath_or_query(&spec)
-                    || is_dangerous_js_loader_module(&spec))
+                    || is_dangerous_js_loader_module(&spec)
+                    || (self.is_candidate && is_candidate_process_spawn_module(&spec)))
             {
                 self.rejected = true;
                 return;

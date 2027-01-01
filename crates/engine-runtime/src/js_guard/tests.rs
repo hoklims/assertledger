@@ -3520,10 +3520,14 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
         );
     }
 
-    // 4. Candidate-only restrictions (`jest.mock` / `jest.spyOn` forbidden in untrusted candidates)
+    // 4. Candidate-only restrictions (`jest.mock` / `jest.spyOn` / process spawning / control-plane
+    //    paths forbidden in untrusted candidates, while legitimate workspace code may spawn processes).
     for cand_forbidden in [
         "import { jest } from '@jest/globals';\njest.mock('./api', () => ({}));\n",
         "import { jest } from '@jest/globals';\njest.spyOn(console, 'error');\n",
+        "const cp = require('node:child_process');\nvoid cp;\n",
+        "import { spawn } from 'child_process';\nvoid spawn;\n",
+        "import cluster from 'node:cluster';\nvoid cluster;\n",
     ] {
         assert!(
             !jest_ws(cand_forbidden),
@@ -3532,6 +3536,19 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
         assert!(
             jest_cand(cand_forbidden),
             "candidate must reject: {cand_forbidden}"
+        );
+    }
+
+    for cand_control_tamper in [
+        "const fs = require('node:fs');\nfs.readFileSync('/proc/self/environ', 'utf8');\n",
+        "const fs = require('node:fs');\nfs.readFileSync('/pr' + 'oc/self/environ', 'utf8');\n",
+        "const fs = require('node:fs');\nfs.writeFileSync('/assertledger/out/jest-report.json', '{}');\n",
+        "const fs = require('node:fs');\nfs.readFileSync('/assertledger/reporter/assertledger-jest-reporter.cjs');\n",
+        "void 'ASSERTLEDGER_JEST_HMAC_KEY';\n",
+    ] {
+        assert!(
+            jest_cand(cand_control_tamper),
+            "candidate must reject control-plane access: {cand_control_tamper}"
         );
     }
 }
