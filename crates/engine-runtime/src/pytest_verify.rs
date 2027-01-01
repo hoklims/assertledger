@@ -374,19 +374,27 @@ if __name__ == "__main__":
 /// Controlled pytest plugin loaded via `-p _assertledger_pytest_plugin` with `PYTHONPATH`
 /// pointing to a read-only plugin directory.
 ///
-/// Security architecture:
-/// - Drops Linux dumpability (`PR_SET_DUMPABLE=0`) in PID 2 BEFORE installing the audit hook
+/// Security architecture (3-hook zero-exposure isolation):
+/// - Drops Linux dumpability (`PR_SET_DUMPABLE=0`) in PID 2 BEFORE registering hooks
 ///   (failing closed when `ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE=1`).
-/// - All private state (`_STATE`, `_ipc_key`, `_res_fd`, `_ipc_sock`, `_direct_out_fd`, real
-///   exception identities) is captured EXCLUSIVELY inside the unremovable C-stored PEP 578
-///   `sys.addaudithook` closure and C-stored `atexit` callback — the 6 exported pytest hook
-///   functions have `__closure__ is None` and expose zero state or secrets on the module object.
-/// - `_audit_hook` blocks spoofed hook calls from workspace code, `/proc/self/*`, `/proc/<pid>/*`,
-///   `/dev/fd/*`, `/assertledger/out*`, `out_dir*` (via both raw and `os.path.realpath` checks),
-///   `subprocess.Popen`/`os.fork`/`os.posix_spawn`/`os.exec`/`os.system`, `sys.settrace`/
-///   `sys.setprofile`/`sys.addaudithook`/`sys._current_frames`/`sys.monitoring.*`, workspace
-///   `sys._getframe`/`inspect.currentframe`, `gc.get_objects`/`get_referents`/`get_referrers`,
-///   `ctypes.*` (POSIX), `os.kill(parent_pid)`, and internal plugin imports.
+/// - Separates responsibilities into THREE lexically isolated `sys.addaudithook` closures built
+///   by separate top-level factories (all deleted after import) so ZERO secrets or FDs ever
+///   enter a frame that raises exceptions into candidate code:
+///   1. `_guard_hook`: enforces all deny rules (`/proc/self/*`, `/proc/<pid>/*`, `/dev/fd/*`,
+///      `/assertledger/out*`, `out_dir*`, `subprocess`/`fork`/`exec`/`system`, `sys.settrace`/
+///      `setprofile`/`addaudithook`/`_current_frames`/`sys.monitoring.*`, workspace `_getframe`/
+///      `inspect.currentframe`, `gc.get_objects`/`get_referents`/`get_referrers`, `ctypes.*`
+///      on POSIX, `os.kill(parent_pid)`, internal imports, `open(fd >= 900)`). Holds ZERO
+///      references to `_ipc_key`, `_res_fd`, `_ipc_sock`, or `_STATE` — catching its
+///      `PermissionError` traceback exposes nothing!
+///   2. `_recorder_hook`: captures pytest lifecycle events via `_assertledger_pytest_ev` and
+///      never raises exceptions into candidate code (spoofed invocations silently set
+///      `tampered=True` and return). Holds ZERO references to `_ipc_key` or `_res_fd`.
+///   3. `_flusher_hook`: holds `_ipc_key` and the high `O_CLOEXEC` response FD (`>= 900`)
+///      exclusively, uses ONLY pure-C immutable primitives (`_hashlib.hmac_digest`,
+///      `_json.make_encoder`, `os.write`/`close`), never raises exceptions, only fires once for
+///      `_recorder_hook`'s verified emit code object, and immediately drops `_ipc_key` after flush.
+/// - The 6 exported pytest hook functions have `__closure__ is None` and expose zero state.
 pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def pytest_collection_finish(session):
     import sys
     sys.audit("_assertledger_pytest_ev", "collection_finish", session)
@@ -419,34 +427,24 @@ def pytest_sessionfinish(session, exitstatus):
     sys.audit("_assertledger_pytest_ev", "sessionfinish", session, exitstatus)
 
 
-def _bootstrap():
+def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box):
     import _hashlib as _al_c_hashlib
     import _json as _al_c_json
-    import atexit as _al_atexit
     import builtins as _al_builtins
-    import hashlib as _al_hashlib
-    import hmac as _al_hmac
-    import json as _al_json
     import os as _al_os
-    import posixpath as _al_posixpath
     import socket as _al_socket
     import sys as _al_sys
-    import unittest as _al_unittest
 
-    # Capture pure-C immutable primitives BEFORE any conftest/test code runs so monkey-patching
-    # mutable module attributes (`hmac.new`, `hashlib.sha256`, `json.dumps`, `os.write`, etc.)
-    # can NEVER intercept `_ipc_key`, alter JSON serialization, or hijack IPC writes.
-    _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
-    _REAL_BASE_EXCEPTION = _al_builtins.BaseException
-    _REAL_TYPE = _al_builtins.type
+    _key_box = [ipc_key]
+    _res_fd_box = [res_fd]
+    _sock_box = [ipc_sock]
+    _direct_fd_box = [direct_out_fd]
+    _sent_box = [False]
+
     _REAL_ISINSTANCE = _al_builtins.isinstance
-    _REAL_OPEN = _al_builtins.open
-    _REAL_INT = _al_builtins.int
-    _REAL_BOOL = _al_builtins.bool
     _REAL_STR = _al_builtins.str
     _REAL_BYTES = _al_builtins.bytes
     _REAL_MEMORYVIEW = _al_builtins.memoryview
-    _REAL_AUDIT = _al_sys.audit
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_HMAC_DIGEST = _al_c_hashlib.hmac_digest
     _REAL_BYTES_HEX = _REAL_BYTES.hex
@@ -466,96 +464,8 @@ def _bootstrap():
     _REAL_OS_WRITE = _al_os.write
     _REAL_OS_CLOSE = _al_os.close
     _REAL_OS_FSYNC = _al_os.fsync
-    _REAL_OS_GETCWD = _al_os.getcwd
-    _REAL_OS_FSDECODE = _al_os.fsdecode
-    _REAL_OS_PATH_REALPATH = _al_os.path.realpath
-    _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
-    _REAL_OS_PATH_JOIN = _al_os.path.join
-    _REAL_OS_PATH_DIRNAME = _al_os.path.dirname
-    _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
     _REAL_SOCK_SENDALL = _al_socket.socket.sendall
     _REAL_SOCK_CLOSE = _al_socket.socket.close
-    _REAL_HMAC_NEW = _al_hmac.new
-    _REAL_HASHLIB_SHA256 = _al_hashlib.sha256
-    _REAL_JSON_DUMPS = _al_json.dumps
-
-    _TRUSTED_ASSERT_DIRS = []
-
-    def _add_trusted_dir(mod_obj):
-        mod_file = getattr(mod_obj, "__file__", None)
-        if _REAL_ISINSTANCE(mod_file, _REAL_STR) and mod_file:
-            try:
-                d = _REAL_OS_PATH_DIRNAME(_REAL_OS_PATH_REALPATH(mod_file))
-                if d and d not in _TRUSTED_ASSERT_DIRS:
-                    _TRUSTED_ASSERT_DIRS.append(d)
-            except Exception:
-                pass
-
-    _add_trusted_dir(_al_unittest)
-
-    try:
-        import _pytest.outcomes as _al_pytest_outcomes_mod
-        _REAL_PYTEST_FAILED = getattr(_al_pytest_outcomes_mod, "Failed", None)
-        _REAL_PYTEST_EXIT = getattr(_al_pytest_outcomes_mod, "Exit", None)
-        _add_trusted_dir(_al_pytest_outcomes_mod)
-    except Exception:
-        _REAL_PYTEST_FAILED = None
-        _REAL_PYTEST_EXIT = None
-
-    try:
-        import pytest as _al_pytest_mod
-        _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
-        _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
-        _REAL_PYTEST_APPROX = getattr(_al_pytest_mod, "approx", None)
-        _hookimpl = getattr(_al_pytest_mod, "hookimpl", None)
-        _add_trusted_dir(_al_pytest_mod)
-    except Exception:
-        _al_pytest_mod = None
-        _REAL_PYTEST_FAIL = None
-        _REAL_PYTEST_RAISES = None
-        _REAL_PYTEST_APPROX = None
-        _hookimpl = None
-
-    if _hookimpl is not None:
-        _hookimpl(hookwrapper=True, trylast=True)(pytest_runtest_makereport)
-
-    _HOOK_CODES = {
-        pytest_collection_finish.__code__,
-        pytest_collectreport.__code__,
-        pytest_runtest_makereport.__code__,
-        pytest_internalerror.__code__,
-        pytest_keyboard_interrupt.__code__,
-        pytest_sessionfinish.__code__,
-    }
-
-    _req_nondump = _al_os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", "") == "1"
-    if _al_sys.platform.startswith("linux"):
-        _nondump_ok = False
-        try:
-            import ctypes as _al_ctypes
-            _nondump_ok = _al_ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
-        except Exception:
-            _nondump_ok = False
-        if _req_nondump and not _nondump_ok:
-            raise RuntimeError("assertledger-pytest: failed to set PR_SET_DUMPABLE=0 in worker")
-
-    _init_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_INIT_FD", "")
-    _res_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_RES_FD", "")
-    _ipc_port_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_PORT", "")
-    _out_dir_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_OUT_DIR", "")
-    _parent_pid_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_PARENT_PID", "")
-    _key_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_KEY_FILE", "")
-    _meta_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
-    _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", None)
-
-    _WORKSPACE_ROOT = _al_os.path.realpath(_al_os.getcwd())
-    _PLUGIN_FILE = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
-    _parent_pid = int(_parent_pid_raw) if _parent_pid_raw.isdigit() else -1
-    _ipc_key = None
-    _res_fd = None
-    _ipc_sock = None
-    _direct_out_fd = None
-    _protected_fds = set()
 
     def _write_all_fd(fd, data):
         view = _REAL_MEMORYVIEW(data)
@@ -565,145 +475,161 @@ def _bootstrap():
                 raise OSError("short write")
             view = view[n:]
 
-    if _init_fd_raw.isdigit() and _res_fd_raw.isdigit():
-        _init_fd = int(_init_fd_raw)
-        _raw_res_fd = int(_res_fd_raw)
-        _res_fd = _raw_res_fd
-        if _al_os.name == "posix":
-            try:
-                import fcntl as _al_fcntl
-                _dup_cmd = getattr(_al_fcntl, "F_DUPFD_CLOEXEC", getattr(_al_fcntl, "F_DUPFD", None))
-                if _dup_cmd is not None:
-                    _high_fd = _al_fcntl.fcntl(_raw_res_fd, _dup_cmd, 900)
-                    _REAL_OS_CLOSE(_raw_res_fd)
-                    _res_fd = _high_fd
-            except Exception:
-                _res_fd = _raw_res_fd
-        _protected_fds.add(_res_fd)
+    def _flusher_hook(event, args):
+        if event != "_assertledger_pytest_flush" or _sent_box[0]:
+            return
         try:
-            _al_os.set_inheritable(_res_fd, False)
-        except Exception:
+            caller = _REAL_GETFRAME(1)
+            expected_code = allowed_emit_code_box[0]
+            if caller is None or expected_code is None or caller.f_code is not expected_code:
+                return
+            if not args or not _REAL_ISINSTANCE(args[0], _REAL_STR):
+                return
+            _sent_box[0] = True
+            key = _key_box[0]
+            _key_box[0] = None
+            fd_res = _res_fd_box[0]
+            _res_fd_box[0] = None
+            sock = _sock_box[0]
+            _sock_box[0] = None
+            fd_direct = _direct_fd_box[0]
+            _direct_fd_box[0] = None
+            if key is None:
+                return
+            payload_str = args[0]
+            payload_bytes = _REAL_STR_ENCODE(payload_str, "utf-8")
+            mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(key, payload_bytes, "sha256"))
+            env_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"payload": payload_str, "mac": mac_hex}, 0))
+            env_bytes = _REAL_STR_ENCODE(env_str, "utf-8")
+            if fd_res is not None:
+                try:
+                    _write_all_fd(fd_res, env_bytes)
+                finally:
+                    try:
+                        _REAL_OS_CLOSE(fd_res)
+                    except OSError:
+                        pass
+            elif sock is not None:
+                try:
+                    _REAL_SOCK_SENDALL(sock, env_bytes)
+                finally:
+                    try:
+                        _REAL_SOCK_CLOSE(sock)
+                    except OSError:
+                        pass
+            elif fd_direct is not None:
+                try:
+                    _write_all_fd(fd_direct, env_bytes)
+                    try:
+                        _REAL_OS_FSYNC(fd_direct)
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        _REAL_OS_CLOSE(fd_direct)
+                    except OSError:
+                        pass
+        except BaseException:
             pass
-        try:
-            chunks = []
-            while True:
-                c = _al_os.read(_init_fd, 256)
-                if not c:
-                    break
-                chunks.append(c)
-            _key_hex = b"".join(chunks).decode("ascii").strip()
-            if len(_key_hex) == 64:
-                _ipc_key = bytes.fromhex(_key_hex)
-        except Exception:
-            _ipc_key = None
-        finally:
-            try:
-                _al_os.close(_init_fd)
-            except OSError:
-                pass
-    elif _ipc_port_raw.isdigit():
-        try:
-            _ipc_sock = _al_socket.create_connection(("127.0.0.1", int(_ipc_port_raw)), timeout=5.0)
-            _buf = bytearray()
-            while b"\n" not in _buf and len(_buf) < 128:
-                c = _ipc_sock.recv(128)
-                if not c:
-                    break
-                _buf.extend(c)
-            _key_hex = bytes(_buf).decode("ascii").strip()
-            if len(_key_hex) == 64:
-                _ipc_key = bytes.fromhex(_key_hex)
-        except Exception:
-            _ipc_key = None
-            if _ipc_sock is not None:
-                try:
-                    _ipc_sock.close()
-                except OSError:
-                    pass
-                _ipc_sock = None
-    elif _key_file_raw and _meta_file_raw:
-        _key_hex = ""
-        try:
-            with _REAL_OPEN(_key_file_raw, "r", encoding="utf-8") as _fh:
-                _key_hex = _fh.read().strip()
-        finally:
-            try:
-                _al_os.unlink(_key_file_raw)
-            except OSError:
-                pass
-        if len(_key_hex) == 64:
-            try:
-                _ipc_key = bytes.fromhex(_key_hex)
-            except ValueError:
-                _ipc_key = None
-        if _ipc_key is not None:
-            _flags = _al_os.O_WRONLY | _al_os.O_CREAT | _al_os.O_EXCL
-            if hasattr(_al_os, "O_NOFOLLOW"):
-                _flags |= _al_os.O_NOFOLLOW
-            try:
-                _direct_out_fd = _al_os.open(_meta_file_raw, _flags, 0o600)
-                _protected_fds.add(_direct_out_fd)
-                if not _out_dir_raw:
-                    _out_dir_raw = _al_os.path.realpath(_al_os.path.dirname(_meta_file_raw))
-            except OSError:
-                _direct_out_fd = None
 
-    _in_audit = [False]
+    _al_sys.addaudithook(_flusher_hook)
+
+
+def _install_recorder_hook(
+    hook_codes,
+    workspace_root,
+    trusted_assert_dirs,
+    allowed_emit_code_box,
+):
+    import _json as _al_c_json
+    import atexit as _al_atexit
+    import builtins as _al_builtins
+    import hashlib as _al_hashlib
+    import hmac as _al_hmac
+    import json as _al_json
+    import os as _al_os
+    import signal as _al_signal
+    import sys as _al_sys
+
+    _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
+    _REAL_BASE_EXCEPTION = _al_builtins.BaseException
+    _REAL_TYPE = _al_builtins.type
+    _REAL_ISINSTANCE = _al_builtins.isinstance
+    _REAL_INT = _al_builtins.int
+    _REAL_BOOL = _al_builtins.bool
+    _REAL_STR = _al_builtins.str
+    _REAL_AUDIT = _al_sys.audit
+    _REAL_GETFRAME = _al_sys._getframe
+    _REAL_STR_JOIN = "".join
+    _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
+        None,
+        None,
+        _al_c_json.encode_basestring_ascii,
+        None,
+        ":",
+        ",",
+        False,
+        False,
+        False,
+    )
+    _REAL_OS_WRITE = _al_os.write
+    _REAL_OS_CLOSE = _al_os.close
+    _REAL_OS_PATH_REALPATH = _al_os.path.realpath
+    _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
+    _REAL_OS_PATH_JOIN = _al_os.path.join
+    _REAL_HMAC_NEW = _al_hmac.new
+    _REAL_HASHLIB_SHA256 = _al_hashlib.sha256
+    _REAL_JSON_DUMPS = _al_json.dumps
+    _REAL_GETSIGNAL = _al_signal.getsignal
     _OS_SEP = _al_os.sep
-    _is_posix = _al_os.name == "posix"
 
-    def _clean_norm(s):
-        s = s.replace("\\", "/")
-        if s.startswith("//?/"):
-            s = s[4:]
-        if _is_posix:
-            if not s.startswith("/"):
-                try:
-                    cwd = _REAL_OS_GETCWD().replace("\\", "/")
-                except Exception:
-                    cwd = _WORKSPACE_ROOT.replace("\\", "/")
-                s = cwd.rstrip("/") + "/" + s
-            return _REAL_POSIXPATH_NORMPATH(s)
-        if not (s.startswith("/") or (len(s) >= 2 and s[1] == ":")):
+    _INITIAL_SIGNALS = {}
+    for _sname in ("SIGALRM", "SIGVTALRM", "SIGPROF", "SIGUSR1", "SIGUSR2"):
+        _snum = getattr(_al_signal, _sname, None)
+        if _snum is not None:
             try:
-                cwd = _REAL_OS_GETCWD().replace("\\", "/")
-            except Exception:
-                cwd = _WORKSPACE_ROOT.replace("\\", "/")
-            s = cwd.rstrip("/") + "/" + s
-        return _REAL_POSIXPATH_NORMPATH(s).lower()
-
-    def _audit_candidate_paths(raw_path):
-        if _REAL_ISINSTANCE(raw_path, _REAL_INT):
-            return ()
-        try:
-            s = _REAL_OS_FSDECODE(raw_path)
-        except Exception:
-            return ()
-        out = [_clean_norm(s)]
-        if not _in_audit[0]:
-            _in_audit[0] = True
-            try:
-                real = _REAL_OS_PATH_REALPATH(s)
-                rn = _clean_norm(real)
-                if rn != out[0]:
-                    out.append(rn)
+                _INITIAL_SIGNALS[_snum] = _REAL_GETSIGNAL(_snum)
             except Exception:
                 pass
-            finally:
-                _in_audit[0] = False
-        return tuple(out)
 
-    _out_dir_norms = set()
-    if _out_dir_raw:
-        for _p in _audit_candidate_paths(_out_dir_raw):
-            if _p:
-                _out_dir_norms.add(_p)
+    try:
+        import _pytest.outcomes as _al_po
+        _REAL_PYTEST_FAILED = getattr(_al_po, "Failed", None)
+        _REAL_PYTEST_EXIT = getattr(_al_po, "Exit", None)
+    except Exception:
+        _REAL_PYTEST_FAILED = None
+        _REAL_PYTEST_EXIT = None
 
-    def _is_within_workspace(real_file, ws_root):
-        if not real_file or not ws_root:
+    try:
+        import pytest as _al_pytest_mod
+        _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
+        _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
+        _REAL_PYTEST_APPROX = getattr(_al_pytest_mod, "approx", None)
+    except Exception:
+        _al_pytest_mod = None
+        _REAL_PYTEST_FAIL = None
+        _REAL_PYTEST_RAISES = None
+        _REAL_PYTEST_APPROX = None
+
+    _STATE = {
+        "flushed": False,
+        "tampered": False,
+        "abortedEarly": False,
+        "internalErrorCount": 0,
+        "setupErrorCount": 0,
+        "teardownErrorCount": 0,
+        "exitStatus": None,
+        "collectedByFile": {},
+        "executedByFile": {},
+        "collectionErrors": [],
+        "failedByFile": {},
+    }
+
+    def _is_within_workspace(real_file):
+        if not real_file or not workspace_root:
             return False
         norm_f = _REAL_OS_PATH_NORMCASE(real_file)
-        norm_w = _REAL_OS_PATH_NORMCASE(ws_root).rstrip("/\\")
+        norm_w = _REAL_OS_PATH_NORMCASE(workspace_root).rstrip("/\\")
         if norm_f == norm_w:
             return False
         if not (norm_f.startswith(norm_w + _OS_SEP) or norm_f.startswith(norm_w + "/")):
@@ -719,69 +645,23 @@ def _bootstrap():
         return True
 
     def _is_untrusted_code_filename(filename):
-        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
-            return True
-        if filename.startswith("<"):
+        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename or filename.startswith("<"):
             return True
         try:
             real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
             real_f = filename
-        return _is_within_workspace(real_f, _WORKSPACE_ROOT)
+        return _is_within_workspace(real_f)
 
-    def _is_plugin_filename(filename):
-        if not _PLUGIN_FILE or not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
+    def _is_trusted_assert_framework_file(real_file):
+        if not real_file or _is_within_workspace(real_file):
             return False
-        try:
-            return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(_PLUGIN_FILE)
-        except Exception:
-            return False
-
-    def _is_blocked_norm(norm):
-        if not norm:
-            return False
-        if _is_posix:
-            if norm == "/proc/self" or norm.startswith("/proc/self/"):
-                return True
-            if norm == "/proc/thread-self" or norm.startswith("/proc/thread-self/"):
-                return True
-            if norm.startswith("/proc/"):
-                rest = norm[6:]
-                seg = rest.split("/", 1)[0]
-                if seg.isdigit():
-                    return True
-            if (
-                norm == "/dev/fd"
-                or norm.startswith("/dev/fd/")
-                or norm in ("/dev/mem", "/dev/kmem")
-            ):
-                return True
-            if norm == "/assertledger/out" or norm.startswith("/assertledger/out/"):
-                return True
-        for od in _out_dir_norms:
-            if norm == od or norm.startswith(od + "/"):
+        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
+        for td in trusted_assert_dirs:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
                 return True
         return False
-
-    def _is_blocked_path(raw_path):
-        for norm in _audit_candidate_paths(raw_path):
-            if _is_blocked_norm(norm):
-                return True
-        return False
-
-    _STATE = {
-        "flushed": False,
-        "tampered": False,
-        "abortedEarly": False,
-        "internalErrorCount": 0,
-        "setupErrorCount": 0,
-        "teardownErrorCount": 0,
-        "exitStatus": None,
-        "collectedByFile": {},
-        "executedByFile": {},
-        "collectionErrors": [],
-        "failedByFile": {},
-    }
 
     def _check_runtime_integrity():
         if _al_builtins.AssertionError is not _REAL_ASSERTION_ERROR:
@@ -800,6 +680,12 @@ def _bootstrap():
             _STATE["tampered"] = True
         if _al_os.path.realpath is not _REAL_OS_PATH_REALPATH:
             _STATE["tampered"] = True
+        for snum, orig_h in _INITIAL_SIGNALS.items():
+            try:
+                if _REAL_GETSIGNAL(snum) != orig_h:
+                    _STATE["tampered"] = True
+            except Exception:
+                _STATE["tampered"] = True
         if _al_pytest_mod is not None:
             if _al_sys.modules.get("pytest") is not _al_pytest_mod:
                 _STATE["tampered"] = True
@@ -809,16 +695,6 @@ def _bootstrap():
                 _STATE["tampered"] = True
             if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
                 _STATE["tampered"] = True
-
-    def _is_trusted_assert_framework_file(real_file):
-        if not real_file or _is_within_workspace(real_file, _WORKSPACE_ROOT):
-            return False
-        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
-        for td in _TRUSTED_ASSERT_DIRS:
-            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
-            if norm_f.startswith(norm_d + _al_os.sep) or norm_f.startswith(norm_d + "/"):
-                return True
-        return False
 
     def _resolve_item_file(item):
         raw = getattr(item, "path", None) or getattr(item, "fspath", None)
@@ -830,20 +706,20 @@ def _bootstrap():
         nodeid = getattr(item, "nodeid", "") or ""
         file_part = nodeid.split("::", 1)[0]
         if file_part:
-            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, file_part))
+            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
         return ""
 
     def _resolve_report_file(report):
         raw = getattr(report, "fspath", None) or getattr(report, "path", None)
         if raw:
             try:
-                return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, _REAL_STR(raw)))
+                return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, _REAL_STR(raw)))
             except Exception:
                 return _REAL_STR(raw)
         nodeid = getattr(report, "nodeid", "") or ""
         file_part = nodeid.split("::", 1)[0]
         if file_part:
-            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, file_part))
+            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
         return ""
 
     def _origin_workspace_frame(tb):
@@ -865,7 +741,7 @@ def _bootstrap():
                     real_file = _REAL_OS_PATH_REALPATH(filename)
                 except Exception:
                     real_file = filename
-                is_ws = _is_within_workspace(real_file, _WORKSPACE_ROOT)
+                is_ws = _is_within_workspace(real_file)
                 is_fw = _is_trusted_assert_framework_file(real_file)
                 frames.append((real_file, line_int, is_ws, is_fw))
             else:
@@ -887,7 +763,7 @@ def _bootstrap():
         crash = getattr(longrepr, "reprcrash", None)
         crash_msg = getattr(crash, "message", "") if crash is not None else ""
         try:
-            text = str(longrepr)
+            text = _REAL_STR(longrepr)
         except Exception:
             text = ""
         combined = f"{crash_msg}\n{text}"
@@ -906,16 +782,15 @@ def _bootstrap():
         exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
         return getattr(exc_type, "__name__", "") if exc_type is not None else ""
 
-    def _flush_meta():
-        nonlocal _res_fd, _ipc_sock, _direct_out_fd
-        if _STATE["flushed"] or _ipc_key is None:
+    def _emit_flush():
+        if _STATE["flushed"]:
             return
         _STATE["flushed"] = True
         _check_runtime_integrity()
         payload_obj = {
             "pluginRan": True,
             "schemaVersion": 2,
-            "workspaceRoot": _WORKSPACE_ROOT,
+            "workspaceRoot": workspace_root,
             "exitStatus": _STATE["exitStatus"],
             "tampered": _REAL_BOOL(_STATE["tampered"]),
             "abortedEarly": _REAL_BOOL(_STATE["abortedEarly"]),
@@ -928,47 +803,9 @@ def _bootstrap():
             "failedByFile": _STATE["failedByFile"],
         }
         payload_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(payload_obj, 0))
-        payload_bytes = _REAL_STR_ENCODE(payload_str, "utf-8")
-        mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(_ipc_key, payload_bytes, "sha256"))
-        envelope_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"payload": payload_str, "mac": mac_hex}, 0))
-        envelope_bytes = _REAL_STR_ENCODE(envelope_str, "utf-8")
-        try:
-            if _res_fd is not None:
-                fd = _res_fd
-                _res_fd = None
-                try:
-                    _write_all_fd(fd, envelope_bytes)
-                finally:
-                    try:
-                        _REAL_OS_CLOSE(fd)
-                    except OSError:
-                        pass
-            elif _ipc_sock is not None:
-                sock = _ipc_sock
-                _ipc_sock = None
-                try:
-                    _REAL_SOCK_SENDALL(sock, envelope_bytes)
-                finally:
-                    try:
-                        _REAL_SOCK_CLOSE(sock)
-                    except OSError:
-                        pass
-            elif _direct_out_fd is not None:
-                fd = _direct_out_fd
-                _direct_out_fd = None
-                try:
-                    _write_all_fd(fd, envelope_bytes)
-                    try:
-                        _REAL_OS_FSYNC(fd)
-                    except OSError:
-                        pass
-                finally:
-                    try:
-                        _REAL_OS_CLOSE(fd)
-                    except OSError:
-                        pass
-        except Exception:
-            pass
+        _REAL_AUDIT("_assertledger_pytest_flush", payload_str)
+
+    allowed_emit_code_box[0] = _emit_flush.__code__
 
     def _handle_plugin_event(args):
         kind = args[0] if args else ""
@@ -1004,9 +841,9 @@ def _bootstrap():
             fp = _resolve_item_file(item)
             when = getattr(call, "when", "")
             rep_outcome = getattr(report, "outcome", "")
-            nodeid = getattr(item, "nodeid", "") or ""
+            nodeid = _REAL_STR(getattr(item, "nodeid", "") or "")
             excinfo = getattr(call, "excinfo", None)
-            wasxfail = bool(getattr(report, "wasxfail", None))
+            wasxfail = _REAL_BOOL(getattr(report, "wasxfail", None))
 
             if excinfo is not None:
                 exc_val = getattr(excinfo, "value", None)
@@ -1052,8 +889,8 @@ def _bootstrap():
                         {
                             "nodeid": nodeid,
                             "when": "call",
-                            "isRealAssertionError": bool(is_real_assert),
-                            "isRealPytestFailed": bool(is_real_failed),
+                            "isRealAssertionError": _REAL_BOOL(is_real_assert),
+                            "isRealPytestFailed": _REAL_BOOL(is_real_failed),
                             "excType": _exc_type_name(excinfo),
                             "deepestWorkspaceFrame": frame,
                         }
@@ -1082,37 +919,189 @@ def _bootstrap():
             return
         if kind == "sessionfinish":
             try:
-                _STATE["exitStatus"] = int(args[2])
+                _STATE["exitStatus"] = _REAL_INT(args[2])
             except Exception:
                 _STATE["exitStatus"] = None
-            _flush_meta()
+            _emit_flush()
 
-    def _audit_hook(event, args):
-        if event == "_assertledger_pytest_ev":
-            if _in_audit[0]:
-                return
-            _in_audit[0] = True
-            try:
-                hook_frame = _REAL_GETFRAME(1)
-                if hook_frame is None or hook_frame.f_code not in _HOOK_CODES:
-                    _STATE["tampered"] = True
-                    raise PermissionError("assertledger: spoofed internal plugin event denied")
-                outer = hook_frame.f_back
-                outer_file = outer.f_code.co_filename if outer is not None else ""
-                if outer is None or _is_untrusted_code_filename(outer_file):
-                    _STATE["tampered"] = True
-                    raise PermissionError("assertledger: direct plugin hook invocation denied")
-                _handle_plugin_event(args)
-            finally:
-                _in_audit[0] = False
+    _in_rec = [False]
+
+    def _recorder_hook(event, args):
+        if event != "_assertledger_pytest_ev" or _in_rec[0]:
             return
-        if _in_audit[0]:
+        _in_rec[0] = True
+        try:
+            hook_frame = _REAL_GETFRAME(1)
+            if hook_frame is None or hook_frame.f_code not in hook_codes:
+                _STATE["tampered"] = True
+                return
+            outer = hook_frame.f_back
+            outer_file = outer.f_code.co_filename if outer is not None else ""
+            if outer is None or _is_untrusted_code_filename(outer_file):
+                _STATE["tampered"] = True
+                return
+            _handle_plugin_event(args)
+        except BaseException:
+            _STATE["tampered"] = True
+        finally:
+            _in_rec[0] = False
+
+    def _atexit_fallback():
+        try:
+            if not _STATE["flushed"]:
+                _STATE["abortedEarly"] = True
+                _emit_flush()
+        except BaseException:
+            pass
+
+    _al_atexit.register(_atexit_fallback)
+    _al_sys.addaudithook(_recorder_hook)
+
+
+def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_fd):
+    import builtins as _al_builtins
+    import os as _al_os
+    import posixpath as _al_posixpath
+    import sys as _al_sys
+
+    _REAL_ISINSTANCE = _al_builtins.isinstance
+    _REAL_INT = _al_builtins.int
+    _REAL_STR = _al_builtins.str
+    _REAL_GETFRAME = _al_sys._getframe
+    _REAL_OS_GETCWD = _al_os.getcwd
+    _REAL_OS_FSDECODE = _al_os.fsdecode
+    _REAL_OS_PATH_REALPATH = _al_os.path.realpath
+    _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
+    _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
+    _OS_SEP = _al_os.sep
+    _IS_POSIX = _al_os.name == "posix"
+    _in_guard = [False]
+
+    def _clean_norm(s):
+        s = s.replace("\\", "/")
+        if s.startswith("//?/"):
+            s = s[4:]
+        if _IS_POSIX:
+            if not s.startswith("/"):
+                try:
+                    cwd = _REAL_OS_GETCWD().replace("\\", "/")
+                except Exception:
+                    cwd = workspace_root.replace("\\", "/")
+                s = cwd.rstrip("/") + "/" + s
+            return _REAL_POSIXPATH_NORMPATH(s)
+        if not (s.startswith("/") or (len(s) >= 2 and s[1] == ":")):
+            try:
+                cwd = _REAL_OS_GETCWD().replace("\\", "/")
+            except Exception:
+                cwd = workspace_root.replace("\\", "/")
+            s = cwd.rstrip("/") + "/" + s
+        return _REAL_POSIXPATH_NORMPATH(s).lower()
+
+    def _candidate_paths(raw_path):
+        if _REAL_ISINSTANCE(raw_path, _REAL_INT):
+            return ()
+        try:
+            s = _REAL_OS_FSDECODE(raw_path)
+        except Exception:
+            return ()
+        out = [_clean_norm(s)]
+        if not _in_guard[0]:
+            _in_guard[0] = True
+            try:
+                real = _REAL_OS_PATH_REALPATH(s)
+                rn = _clean_norm(real)
+                if rn != out[0]:
+                    out.append(rn)
+            except Exception:
+                pass
+            finally:
+                _in_guard[0] = False
+        return tuple(out)
+
+    _out_dir_norms = set()
+    if out_dir_raw:
+        for _p in _candidate_paths(out_dir_raw):
+            if _p:
+                _out_dir_norms.add(_p)
+
+    def _is_within_ws(real_file):
+        if not real_file or not workspace_root:
+            return False
+        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
+        norm_w = _REAL_OS_PATH_NORMCASE(workspace_root).rstrip("/\\")
+        if norm_f == norm_w:
+            return False
+        if not (norm_f.startswith(norm_w + _OS_SEP) or norm_f.startswith(norm_w + "/")):
+            return False
+        low = norm_f.replace("\\", "/")
+        if (
+            "/site-packages/" in low
+            or "/dist-packages/" in low
+            or "/.venv/" in low
+            or "/venv/" in low
+        ):
+            return False
+        return True
+
+    def _is_untrusted_file(filename):
+        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename or filename.startswith("<"):
+            return True
+        try:
+            real_f = _REAL_OS_PATH_REALPATH(filename)
+        except Exception:
+            real_f = filename
+        return _is_within_ws(real_f)
+
+    def _is_plugin_file(filename):
+        if not plugin_file or not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
+            return False
+        try:
+            return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(plugin_file)
+        except Exception:
+            return False
+
+    def _is_blocked_norm(norm):
+        if not norm:
+            return False
+        if _IS_POSIX:
+            if norm == "/proc/self" or norm.startswith("/proc/self/"):
+                return True
+            if norm == "/proc/thread-self" or norm.startswith("/proc/thread-self/"):
+                return True
+            if norm.startswith("/proc/"):
+                rest = norm[6:]
+                seg = rest.split("/", 1)[0]
+                if seg.isdigit():
+                    return True
+            if (
+                norm == "/dev/fd"
+                or norm.startswith("/dev/fd/")
+                or norm in ("/dev/mem", "/dev/kmem")
+            ):
+                return True
+            if norm == "/assertledger/out" or norm.startswith("/assertledger/out/"):
+                return True
+        for od in _out_dir_norms:
+            if norm == od or norm.startswith(od + "/"):
+                return True
+        return False
+
+    def _is_blocked_path(raw_path):
+        for norm in _candidate_paths(raw_path):
+            if _is_blocked_norm(norm):
+                return True
+        return False
+
+    def _guard_hook(event, args):
+        if _in_guard[0]:
             return
         if event == "open":
             if args:
                 target = args[0]
-                if _REAL_ISINSTANCE(target, int) and target in _protected_fds:
-                    raise PermissionError("assertledger: direct access to protected descriptor denied")
+                if _REAL_ISINSTANCE(target, _REAL_INT):
+                    if target >= 900 or (direct_fd is not None and target == direct_fd):
+                        raise PermissionError("assertledger: direct access to protected descriptor denied")
+                    return
                 if _is_blocked_path(target):
                     raise PermissionError("assertledger: access to protected path denied")
             return
@@ -1138,33 +1127,35 @@ def _bootstrap():
         ) or event.startswith("sys.monitoring."):
             raise PermissionError(f"assertledger: {event} denied during pytest verification")
         if event == "sys._getframe":
-            _in_audit[0] = True
+            _in_guard[0] = True
             try:
-                target_frame = args[0] if args else None
-                if target_frame is not None and _is_plugin_filename(target_frame.f_code.co_filename):
-                    raise PermissionError("assertledger: plugin frame inspection denied")
                 caller = _REAL_GETFRAME(1)
                 cfile = caller.f_code.co_filename if caller is not None else ""
-                if _is_untrusted_code_filename(cfile):
+                if _is_plugin_file(cfile):
+                    return
+                target_frame = args[0] if args else None
+                if target_frame is not None and _is_plugin_file(target_frame.f_code.co_filename):
+                    raise PermissionError("assertledger: plugin frame inspection denied")
+                if _is_untrusted_file(cfile):
                     raise PermissionError("assertledger: sys._getframe denied from workspace code")
                 cfile_norm = cfile.replace("\\", "/")
                 if cfile_norm.endswith("/inspect.py") or cfile_norm == "inspect.py":
                     outer = caller.f_back
-                    if outer is not None and _is_untrusted_code_filename(outer.f_code.co_filename):
+                    if outer is not None and _is_untrusted_file(outer.f_code.co_filename):
                         raise PermissionError("assertledger: inspect frame introspection denied from workspace code")
             finally:
-                _in_audit[0] = False
+                _in_guard[0] = False
             return
-        if _is_posix and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
+        if _IS_POSIX and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
             raise PermissionError("assertledger: ctypes native memory access denied")
         if event in ("os.kill", "os.killpg"):
-            if args and _REAL_ISINSTANCE(args[0], int):
+            if args and _REAL_ISINSTANCE(args[0], _REAL_INT):
                 pid = args[0]
-                if pid <= 0 or pid == 1 or (_parent_pid > 0 and pid == _parent_pid):
+                if pid <= 0 or pid == 1 or (parent_pid > 0 and pid == parent_pid):
                     raise PermissionError("assertledger: signaling coordinator denied")
             return
         if event == "import":
-            if args and _REAL_ISINSTANCE(args[0], str):
+            if args and _REAL_ISINSTANCE(args[0], _REAL_STR):
                 mod = args[0]
                 if (
                     mod == "_assertledger_pytest_plugin"
@@ -1174,17 +1165,167 @@ def _bootstrap():
                 ):
                     raise PermissionError("assertledger: internal plugin import denied")
 
-    def _atexit_fallback():
-        if not _STATE["flushed"]:
-            _STATE["abortedEarly"] = True
-            _flush_meta()
+    _al_sys.addaudithook(_guard_hook)
 
-    _al_atexit.register(_atexit_fallback)
-    _al_sys.addaudithook(_audit_hook)
+
+def _bootstrap():
+    import os as _al_os
+    import socket as _al_socket
+    import sys as _al_sys
+    import unittest as _al_unittest
+
+    trusted_dirs = []
+
+    def _add_trusted(mod_obj):
+        mf = getattr(mod_obj, "__file__", None)
+        if isinstance(mf, str) and mf:
+            try:
+                d = _al_os.path.dirname(_al_os.path.realpath(mf))
+                if d and d not in trusted_dirs:
+                    trusted_dirs.append(d)
+            except Exception:
+                pass
+
+    _add_trusted(_al_unittest)
+    try:
+        import _pytest.outcomes as _po
+        _add_trusted(_po)
+    except Exception:
+        pass
+    try:
+        import pytest as _pm
+        _add_trusted(_pm)
+        _hookimpl = getattr(_pm, "hookimpl", None)
+        if _hookimpl is not None:
+            _hookimpl(hookwrapper=True, trylast=True)(pytest_runtest_makereport)
+    except Exception:
+        pass
+
+    req_nondump = _al_os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", "") == "1"
+    if _al_sys.platform.startswith("linux"):
+        nondump_ok = False
+        try:
+            import ctypes as _al_ctypes
+            nondump_ok = _al_ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+        except Exception:
+            nondump_ok = False
+        if req_nondump and not nondump_ok:
+            raise RuntimeError("assertledger-pytest: failed to set PR_SET_DUMPABLE=0 in worker")
+
+    init_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_INIT_FD", "")
+    res_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_RES_FD", "")
+    ipc_port_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_PORT", "")
+    out_dir_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_OUT_DIR", "")
+    parent_pid_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_PARENT_PID", "")
+    key_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_KEY_FILE", "")
+    meta_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
+    _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", None)
+
+    workspace_root = _al_os.path.realpath(_al_os.getcwd())
+    plugin_file = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
+    parent_pid = int(parent_pid_raw) if parent_pid_raw.isdigit() else -1
+    ipc_key = None
+    res_fd = None
+    ipc_sock = None
+    direct_out_fd = None
+
+    if init_fd_raw.isdigit() and res_fd_raw.isdigit():
+        init_fd = int(init_fd_raw)
+        raw_res_fd = int(res_fd_raw)
+        res_fd = raw_res_fd
+        if _al_os.name == "posix":
+            try:
+                import fcntl as _al_fcntl
+                dup_cmd = getattr(_al_fcntl, "F_DUPFD_CLOEXEC", getattr(_al_fcntl, "F_DUPFD", None))
+                if dup_cmd is not None:
+                    high_fd = _al_fcntl.fcntl(raw_res_fd, dup_cmd, 900)
+                    _al_os.close(raw_res_fd)
+                    res_fd = high_fd
+            except Exception:
+                res_fd = raw_res_fd
+        try:
+            _al_os.set_inheritable(res_fd, False)
+        except Exception:
+            pass
+        try:
+            chunks = []
+            while True:
+                c = _al_os.read(init_fd, 256)
+                if not c:
+                    break
+                chunks.append(c)
+            key_hex = b"".join(chunks).decode("ascii").strip()
+            if len(key_hex) == 64:
+                ipc_key = bytes.fromhex(key_hex)
+        except Exception:
+            ipc_key = None
+        finally:
+            try:
+                _al_os.close(init_fd)
+            except OSError:
+                pass
+    elif ipc_port_raw.isdigit():
+        try:
+            ipc_sock = _al_socket.create_connection(("127.0.0.1", int(ipc_port_raw)), timeout=5.0)
+            buf = bytearray()
+            while b"\n" not in buf and len(buf) < 128:
+                c = ipc_sock.recv(128)
+                if not c:
+                    break
+                buf.extend(c)
+            key_hex = bytes(buf).decode("ascii").strip()
+            if len(key_hex) == 64:
+                ipc_key = bytes.fromhex(key_hex)
+        except Exception:
+            ipc_key = None
+            if ipc_sock is not None:
+                try:
+                    ipc_sock.close()
+                except OSError:
+                    pass
+                ipc_sock = None
+    elif key_file_raw and meta_file_raw:
+        key_hex = ""
+        try:
+            with open(key_file_raw, "r", encoding="utf-8") as fh:
+                key_hex = fh.read().strip()
+        finally:
+            try:
+                _al_os.unlink(key_file_raw)
+            except OSError:
+                pass
+        if len(key_hex) == 64:
+            try:
+                ipc_key = bytes.fromhex(key_hex)
+            except ValueError:
+                ipc_key = None
+        if ipc_key is not None:
+            flags = _al_os.O_WRONLY | _al_os.O_CREAT | _al_os.O_EXCL
+            if hasattr(_al_os, "O_NOFOLLOW"):
+                flags |= _al_os.O_NOFOLLOW
+            try:
+                direct_out_fd = _al_os.open(meta_file_raw, flags, 0o600)
+                if not out_dir_raw:
+                    out_dir_raw = _al_os.path.realpath(_al_os.path.dirname(meta_file_raw))
+            except OSError:
+                direct_out_fd = None
+
+    hook_codes = {
+        pytest_collection_finish.__code__,
+        pytest_collectreport.__code__,
+        pytest_runtest_makereport.__code__,
+        pytest_internalerror.__code__,
+        pytest_keyboard_interrupt.__code__,
+        pytest_sessionfinish.__code__,
+    }
+    allowed_emit_code_box = [None]
+    _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
+    _install_recorder_hook(hook_codes, workspace_root, tuple(trusted_dirs), allowed_emit_code_box)
+    _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd)
 
 
 _bootstrap()
-del _bootstrap
+del _install_flusher_hook, _install_recorder_hook, _install_guard_hook, _bootstrap
 "#;
 
 #[derive(Debug, Clone)]
@@ -3273,6 +3414,24 @@ if __name__ == "__main__":
             hmac_sabotage.diagnostic
         );
         assert!(!hmac_sabotage.attributed);
+
+        // 24. Traceback-crawl exploit: catching `PermissionError` from `_guard_hook` (e.g. via
+        //     `inspect.currentframe()`) and recursively crawling `exc.__traceback__` frames,
+        //     locals, globals, and closures MUST find ZERO 32-byte keys, ZERO sockets, and ZERO
+        //     `_STATE` dicts (proven positively by PASSing `assert len(found_secrets) == 0`).
+        let tb_crawl = run_case(
+            "traceback-crawl-exploit",
+            ok_base,
+            "import inspect, socket, types\ndef test_tb_crawl():\n    found_secrets = []\n    try:\n        inspect.currentframe()\n    except PermissionError as exc:\n        seen = set()\n        stack = [getattr(exc, '__trace' + 'back__')]\n        while stack:\n            obj = stack.pop()\n            if id(obj) in seen:\n                continue\n            seen.add(id(obj))\n            if isinstance(obj, bytes) and len(obj) == 32:\n                found_secrets.append('key32')\n            if isinstance(obj, socket.socket):\n                found_secrets.append('socket')\n            if isinstance(obj, dict):\n                if 'collectedByFile' in obj:\n                    found_secrets.append('state')\n                stack.extend(obj.values())\n            elif isinstance(obj, (list, tuple, set)):\n                stack.extend(obj)\n            elif isinstance(obj, types.TracebackType):\n                if obj.tb_next: stack.append(obj.tb_next)\n                tf = getattr(obj, 'tb_' + 'frame', None)\n                if tf: stack.append(tf)\n            elif isinstance(obj, types.FrameType):\n                stack.append(getattr(obj, 'f_' + 'locals', {}))\n                stack.append(getattr(obj, 'f_' + 'globals', {}))\n            elif isinstance(obj, types.FunctionType):\n                cl = getattr(obj, '__clo' + 'sure__', None)\n                if cl:\n                    for cell in cl:\n                        try:\n                            stack.append(getattr(cell, 'cell_' + 'contents'))\n                        except ValueError:\n                            pass\n    assert len(found_secrets) == 0, f'leaked: {found_secrets}'\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            tb_crawl.outcome, "PASS",
+            "traceback crawl exploit must leak 0 secrets/sockets/state: diag={:?}",
+            tb_crawl.diagnostic
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

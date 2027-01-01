@@ -65,7 +65,11 @@ const PROTECTED_ENV_KEYS: &[&str] = &[
 
 const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "__closure__",
+    "__traceback__",
     "cell_contents",
+    "tb_frame",
+    "co_freevars",
+    "co_cellvars",
     "f_locals",
     "f_globals",
     "f_back",
@@ -80,6 +84,9 @@ const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "get_referents",
     "get_referrers",
     "get_objects",
+    "setitimer",
+    "raise_signal",
+    "pthread_kill",
 ];
 
 const ASSIGNMENT_OPS: &[&str] = &[
