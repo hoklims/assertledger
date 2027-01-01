@@ -737,7 +737,9 @@ if (typeof origModuleLoad === "function") {
         norm.endsWith("/jest-util/build/index.cjs");
       const isSchedulerHelper =
         !isWorkerMode &&
-        (norm.endsWith("/jest-core/build/testSchedulerHelper.js") ||
+        (norm.endsWith("/@jest/core/build/testSchedulerHelper.js") ||
+          norm.endsWith("/@jest/core/build/testSchedulerHelper.cjs") ||
+          norm.endsWith("/jest-core/build/testSchedulerHelper.js") ||
           norm.endsWith("/jest-core/build/testSchedulerHelper.cjs"));
       if (isDeepCyclicCopyFile) {
         if (typeof loaded === "function") {
@@ -1148,6 +1150,7 @@ class AssertLedgerJestReporter {
     this.suitesByFile = {};
     this.verifiedWorkerSuites = new Set();
     this.workerAuthFailed = false;
+    this.workerAuthReason = "";
     this.wasInterrupted = false;
     this.numRuntimeErrorTestSuites = 0;
     this.openHandleCount = 0;
@@ -1200,6 +1203,9 @@ class AssertLedgerJestReporter {
         !verifyWorkerMeta(workerMetaEnv.payload, workerMetaEnv.mac)
       ) {
         this.workerAuthFailed = true;
+        this.workerAuthReason = workerMetaEnv
+          ? "invalid-worker-hmac"
+          : `missing-worker-meta(forked=${hasForkedWorkers()})`;
         return;
       }
       let verifiedMeta;
@@ -1207,6 +1213,7 @@ class AssertLedgerJestReporter {
         verifiedMeta = JSON.parse(workerMetaEnv.payload);
       } catch {
         this.workerAuthFailed = true;
+        this.workerAuthReason = "invalid-worker-json";
         return;
       }
       if (
@@ -1217,6 +1224,7 @@ class AssertLedgerJestReporter {
         !Array.isArray(verifiedMeta.failedTests)
       ) {
         this.workerAuthFailed = true;
+        this.workerAuthReason = "worker-meta-header-mismatch";
         return;
       }
       let passedTests = 0;
@@ -1229,6 +1237,7 @@ class AssertLedgerJestReporter {
           const wmFailed = verifiedMeta.failedTests[failedIdx++];
           if (!wmFailed || typeof wmFailed !== "object") {
             this.workerAuthFailed = true;
+            this.workerAuthReason = "worker-meta-failed-count-mismatch";
             return;
           }
           const messages = Array.isArray(tc.failureMessages) ? tc.failureMessages : [];
@@ -1238,12 +1247,14 @@ class AssertLedgerJestReporter {
             .digest("hex");
           if (wmFailed.failureMessagesDigest !== digest) {
             this.workerAuthFailed = true;
+            this.workerAuthReason = "worker-meta-digest-mismatch";
             return;
           }
         }
       }
       if (passedTests !== verifiedMeta.passedTests || failedIdx !== verifiedMeta.failedTests.length) {
         this.workerAuthFailed = true;
+        this.workerAuthReason = "worker-meta-totals-mismatch";
         return;
       }
       this.suitesByFile[filePath] = {
@@ -1340,6 +1351,9 @@ class AssertLedgerJestReporter {
   _flush() {
     if (outFd !== null && evidenceKey) {
       if (this.workerAuthFailed) {
+        try {
+          process.stderr.write(`assertledger-jest: worker auth failed (${this.workerAuthReason})\n`);
+        } catch {}
         closeSync(outFd);
         outFd = null;
         return;
@@ -5139,7 +5153,8 @@ process.exit(anyFail ? 1 : 0);
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("node_modules/jest-util/build")).expect("mkdir jest-util");
-        std::fs::create_dir_all(dir.join("node_modules/jest-core/build")).expect("mkdir jest-core");
+        std::fs::create_dir_all(dir.join("node_modules/@jest/core/build"))
+            .expect("mkdir @jest/core");
         let reporter_path = dir.join(JEST_REPORTER_ASSET);
         let preload_path = dir.join(JEST_FREEZE_ASSET);
         let out_path = dir.join(JEST_META_NAME);
@@ -5147,7 +5162,7 @@ process.exit(anyFail ? 1 : 0);
         std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).expect("write reporter");
         std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).expect("write preload");
         std::fs::write(
-            dir.join("node_modules/jest-core/build/testSchedulerHelper.js"),
+            dir.join("node_modules/@jest/core/build/testSchedulerHelper.js"),
             r#""use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.shouldRunInBand = function shouldRunInBand() { return true; };
@@ -5256,7 +5271,7 @@ process.disconnect();
         let parent_script = r#""use strict";
 const cp = require("node:child_process");
 const path = require("node:path");
-const { shouldRunInBand } = require("./node_modules/jest-core/build/testSchedulerHelper.js");
+const { shouldRunInBand } = require("./node_modules/@jest/core/build/testSchedulerHelper.js");
 const Reporter = require("./assertledger-jest-reporter.cjs");
 const ws = process.argv[2];
 
