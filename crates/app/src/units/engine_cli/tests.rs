@@ -1447,9 +1447,11 @@ fn bun_monorepo_root_authority_resolves_primary_framework_and_keeps_ambiguous_re
 
 #[test]
 fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
-    // 1. Clean Jest repo initializes cleanly to v5.0.0 with native `jest` adapter
+    // 1. Clean Jest repo (including `.test.jsx` and non-test `__tests__/helper.js`) initializes
+    //    cleanly to v5.0.0 with native `jest` adapter and satisfies strict v5 config/lock/result parsers.
     let jest_repo = temp_cli_dir("jest-init-v5");
     fs::create_dir_all(jest_repo.join("tests")).unwrap();
+    fs::create_dir_all(jest_repo.join("__tests__")).unwrap();
     fs::write(
         jest_repo.join("package.json"),
         r#"{"name":"jest-demo","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"jest"}}"#,
@@ -1459,6 +1461,16 @@ fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
     fs::write(
         jest_repo.join("tests/base.test.js"),
         "test('base', () => expect(1 + 1).toBe(2));\n",
+    )
+    .unwrap();
+    fs::write(
+        jest_repo.join("tests/app.test.jsx"),
+        "test('jsx', () => expect(2 + 2).toBe(4));\n",
+    )
+    .unwrap();
+    fs::write(
+        jest_repo.join("__tests__/helper.js"),
+        "module.exports.answer = 42;\n",
     )
     .unwrap();
     let root_str = jest_repo.to_string_lossy().to_string();
@@ -1472,19 +1484,48 @@ fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
     assert_eq!(doc_res["status"], "WOULD_CREATE");
     assert_eq!(doc_res["detections"]["framework"], "jest");
     assert_eq!(doc_res["detections"]["adapterRecommendation"], "jest");
-    assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(&doc_res)
-        .expect("jest init result must satisfy v5 schema");
+    assertledger_contracts::parsers::repository::parse_repository_init_result_v5(&doc_res)
+        .expect("jest doctor result must satisfy v5 schema");
 
     let (init_res, _) =
         initialize_repository_cli(&root_str, &CliInitOptions::default(), &mut Vec::new())
             .expect("jest init");
     assert_eq!(init_res["schemaVersion"], "5.0.0");
     assert_eq!(init_res["status"], "CREATED");
+    assertledger_contracts::parsers::repository::parse_repository_init_result_v5(&init_res)
+        .expect("jest init result must satisfy v5 schema");
+
     let cfg_raw = fs::read_to_string(jest_repo.join(INIT_CONFIG_FILE)).expect("read config");
     let cfg_val: Value = serde_json::from_str(&cfg_raw).expect("parse config");
+    assertledger_contracts::parsers::repository::parse_repository_init_config_v5(&cfg_val)
+        .expect("jest config must satisfy v5 schema");
     assert_eq!(cfg_val["schemaVersion"], "5.0.0");
     assert_eq!(cfg_val["adapter"]["kind"], "jest");
     assert_eq!(cfg_val["adapter"]["executable"], "jest");
+    assert_eq!(
+        cfg_val["adapter"]["baseTestFiles"],
+        json!(["tests/app.test.jsx", "tests/base.test.js"])
+    );
+
+    let lock_raw = fs::read_to_string(jest_repo.join(INIT_LOCK_FILE)).expect("read lock");
+    let lock_val: Value = serde_json::from_str(&lock_raw).expect("parse lock");
+    assertledger_contracts::parsers::repository::parse_repository_init_lock_v5(&lock_val)
+        .expect("jest lock must satisfy v5 schema");
+    let evidence_paths: Vec<&str> = lock_val["evidence"]
+        .as_array()
+        .expect("evidence array")
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert!(
+        evidence_paths.contains(&"tests/app.test.jsx"),
+        "tests/app.test.jsx must be recorded in v5 lock evidence: {evidence_paths:?}"
+    );
+    assert!(
+        !evidence_paths.contains(&"__tests__/helper.js"),
+        "non-.test/.spec __tests__/helper.js must not be misclassified as TEST_SOURCE: {evidence_paths:?}"
+    );
+
     assert_eq!(
         detect_check_adapter_kind(&jest_repo, "tests/base.test.js"),
         "jest"

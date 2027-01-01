@@ -324,20 +324,22 @@ fn init_bun_test_source(file: &str) -> bool {
         || (stem.ends_with(".spec") && stem.len() > ".spec".len()))
 }
 
-fn init_jest_test_source(file: &str) -> bool {
-    if init_bun_test_source(file) {
-        return true;
-    }
-    let in_tests_dir = file.starts_with("__tests__/") || file.contains("/__tests__/");
-    let ext = file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    in_tests_dir
-        && matches!(
-            ext,
-            "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
-        )
+fn is_v5_jsx_test_source(file: &str) -> bool {
+    let Some(stem_path) = file.strip_suffix(".jsx") else {
+        return false;
+    };
+    stem_path.ends_with(".test") || stem_path.ends_with(".spec")
 }
 
-fn init_evidence_kind(file: &str, allow_v4_ecosystems: bool) -> Option<&'static str> {
+fn init_jest_test_source(file: &str) -> bool {
+    init_bun_test_source(file)
+}
+
+fn init_evidence_kind_for_tier(
+    file: &str,
+    allow_v4_ecosystems: bool,
+    allow_v5_test_sources: bool,
+) -> Option<&'static str> {
     if matches!(file, "package.json" | "pyproject.toml" | "requirements.txt")
         || (allow_v4_ecosystems && file == "Cargo.toml")
     {
@@ -361,7 +363,7 @@ fn init_evidence_kind(file: &str, allow_v4_ecosystems: bool) -> Option<&'static 
     if init_ci_provider(file).is_some() {
         return Some("CI_CONFIG");
     }
-    if is_js_ts_test_source(file) {
+    if is_js_ts_test_source(file) || (allow_v5_test_sources && is_v5_jsx_test_source(file)) {
         return Some("TEST_SOURCE");
     }
     None
@@ -852,7 +854,11 @@ fn scan_repository_inventory(
     let mut unreadable_evidence = BTreeSet::new();
 
     for file in &in_scope_files {
-        let ev_kind = init_evidence_kind(file, options.allow_v4_ecosystems);
+        let ev_kind = init_evidence_kind_for_tier(
+            file,
+            options.allow_v4_ecosystems,
+            options.allow_v4_ecosystems,
+        );
         if ev_kind.is_some() || file == "package.json" || file == "pyproject.toml" {
             let ok = read_evidence_entry(
                 root,
@@ -1022,7 +1028,9 @@ fn collect_framework_facts(
             record_fw("vitest", file);
             continue;
         }
-        if init_evidence_kind(file, allow_v4_ecosystems) != Some("TEST_SOURCE") {
+        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
+            != Some("TEST_SOURCE")
+        {
             continue;
         }
         let lower = file.to_ascii_lowercase();
@@ -1606,11 +1614,15 @@ fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitA
     let config_content = init_json_bytes(&config_val)?;
     let config_digest = sha256_canonical(&config_val)?;
 
+    let allow_v5_test_sources = schema_ver == "5.0.0";
     let mut evidence_files: Vec<String> = inputs
         .scanned
         .in_scope_files
         .iter()
-        .filter(|f| init_evidence_kind(f, inputs.allow_v4_ecosystems).is_some())
+        .filter(|f| {
+            init_evidence_kind_for_tier(f, inputs.allow_v4_ecosystems, allow_v5_test_sources)
+                .is_some()
+        })
         .cloned()
         .collect();
     if let Some(ref aep) = inputs.adapter_evidence_path
@@ -1630,7 +1642,8 @@ fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitA
         let kind = if inputs.adapter_evidence_path.as_deref() == Some(file.as_str()) {
             "ADAPTER_CONFIG"
         } else {
-            init_evidence_kind(file, inputs.allow_v4_ecosystems).unwrap_or("ADAPTER_CONFIG")
+            init_evidence_kind_for_tier(file, inputs.allow_v4_ecosystems, allow_v5_test_sources)
+                .unwrap_or("ADAPTER_CONFIG")
         };
         evidence.push(json!({
             "path": file,

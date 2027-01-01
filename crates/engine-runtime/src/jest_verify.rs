@@ -69,6 +69,7 @@ const JEST_META_REPORTER_SOURCE: &str = r#""use strict";
 const { writeFileSync } = require("node:fs");
 const { types: utilTypes } = require("node:util");
 const outPath = process.env.ASSERTLEDGER_JEST_META_FILE;
+delete process.env.ASSERTLEDGER_JEST_META_FILE;
 
 function hasProxyInChain(obj) {
   let cur = obj;
@@ -767,19 +768,21 @@ fn build_jest_cli_args(
     safe_cfg: Option<&str>,
     normalized_test_files: &[String],
 ) -> Vec<String> {
+    // Place `--reporters` (a yargs `array` option in Jest CLI) BEFORE non-array flags so
+    // positional test file paths are never swallowed as custom reporter module names.
     let mut args = vec![
+        "--reporters=default".to_string(),
+        format!("--reporters={reporter_path}"),
         "--runInBand".to_string(),
         "--no-cache".to_string(),
+        "--watchman=false".to_string(),
         "--watchAll=false".to_string(),
         "--runTestsByPath".to_string(),
         "--json".to_string(),
         format!("--outputFile={report_path}"),
-        "--reporters=default".to_string(),
-        format!("--reporters={reporter_path}"),
     ];
     if let Some(cfg) = safe_cfg {
-        args.push("--config".to_string());
-        args.push(cfg.to_string());
+        args.push(format!("--config={cfg}"));
     }
     args.extend(normalized_test_files.iter().cloned());
     args
@@ -947,6 +950,14 @@ async fn run_jest_locally(
     })
 }
 
+fn read_regular_local_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("refused non-regular or symlink Jest output file".to_string());
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
 fn load_jest_report_and_meta(
     run_out: &JestRunOutput,
     is_container: bool,
@@ -961,13 +972,12 @@ fn load_jest_report_and_meta(
             .clone()
             .ok_or_else(|| "missing container Jest JSON report".to_string())
     } else {
-        std::fs::read(
+        read_regular_local_file(
             run_out
                 .local_report_path
                 .as_deref()
                 .unwrap_or(Path::new("")),
         )
-        .map_err(|e| e.to_string())
     };
     let report_bytes = match report_read_res {
         Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
@@ -1007,8 +1017,7 @@ fn load_jest_report_and_meta(
             .clone()
             .ok_or_else(|| "missing container Jest meta report".to_string())
     } else {
-        std::fs::read(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
+        read_regular_local_file(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
     };
     let meta = match meta_read_res {
         Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => serde_json::from_slice::<Value>(&b)
@@ -2414,6 +2423,10 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+  process.exit(2);
+}
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
   wasInterrupted: false,
@@ -2830,6 +2843,10 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+  process.exit(2);
+}
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
   wasInterrupted: false,
@@ -3039,6 +3056,10 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) {
+  process.stderr.write("ASSERTLEDGER_JEST_META_FILE leaked to process.env after reporter load\n");
+  process.exit(2);
+}
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
   wasInterrupted: false,
@@ -3159,5 +3180,89 @@ process.exit(anyFail ? 1 : 0);
             replayed.valid,
             "v7 jest git manifest must replay cleanly: {replayed:?}"
         );
+    }
+
+    #[test]
+    fn build_jest_cli_args_keeps_reporters_before_non_array_flags() {
+        let files = vec![
+            "tests/base.test.js".to_string(),
+            "tests/regression.test.js".to_string(),
+        ];
+        let args = build_jest_cli_args(
+            "/assertledger/out/jest-report.json",
+            "/assertledger/reporter/assertledger-jest-reporter.cjs",
+            None,
+            &files,
+        );
+        let last_reporter_idx = args
+            .iter()
+            .rposition(|a| a.starts_with("--reporters="))
+            .expect("reporters arg present");
+        let run_in_band_idx = args
+            .iter()
+            .position(|a| a == "--runInBand")
+            .expect("--runInBand present");
+        let first_test_idx = args
+            .iter()
+            .position(|a| a == "tests/base.test.js")
+            .expect("first test present");
+        assert!(
+            last_reporter_idx < run_in_band_idx && run_in_band_idx < first_test_idx,
+            "yargs array option `--reporters` must terminate before positional test paths: {args:?}"
+        );
+        assert_eq!(
+            args.get(first_test_idx - 1).map(String::as_str),
+            Some("--outputFile=/assertledger/out/jest-report.json")
+        );
+
+        let args_cfg = build_jest_cli_args(
+            "/assertledger/out/jest-report.json",
+            "/assertledger/reporter/assertledger-jest-reporter.cjs",
+            Some("jest.config.cjs"),
+            &files,
+        );
+        let cfg_test_idx = args_cfg
+            .iter()
+            .position(|a| a == "tests/base.test.js")
+            .expect("first test present with config");
+        assert_eq!(
+            args_cfg.get(cfg_test_idx - 1).map(String::as_str),
+            Some("--config=jest.config.cjs")
+        );
+    }
+
+    #[test]
+    fn read_regular_local_file_rejects_directories_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-local-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let regular = dir.join("report.json");
+        std::fs::write(&regular, br#"{"ok":true}"#).expect("write regular");
+
+        assert_eq!(
+            read_regular_local_file(&regular).expect("regular file readable"),
+            br#"{"ok":true}"#
+        );
+        let dir_err = read_regular_local_file(&dir).expect_err("directory must be refused");
+        assert!(dir_err.contains("non-regular or symlink"), "err={dir_err}");
+
+        let link = dir.join("link.json");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&regular, &link).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_file(&regular, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let link_created = false;
+        if link_created {
+            let link_err = read_regular_local_file(&link).expect_err("symlink must be refused");
+            assert!(
+                link_err.contains("non-regular or symlink"),
+                "err={link_err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -549,7 +549,7 @@ jobs:
           git -C "${JEST_REPO}" commit -q -m "fix"
           AFTER_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
 
-          "${BIN}" check "${JEST_REPO}" \
+          if ! "${BIN}" check "${JEST_REPO}" \
             --before "${BEFORE_JEST}" \
             --after "${AFTER_JEST}" \
             --neutral "${AFTER_JEST}" \
@@ -559,14 +559,22 @@ jobs:
             --out .assertledger/out \
             --overwrite \
             --container-image "${JEST_IMG}" \
-            --json > "${RUNNER_TEMP}/jest-manifest.json"
-          jq -e '
+            --json > "${RUNNER_TEMP}/jest-manifest.json"; then
+            echo "=== Jest container check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/jest-manifest.json" >&2 || true
+            exit 1
+          fi
+          if ! jq -e '
             .schemaVersion == "7.0.0"
             and .decision.status == "VERIFIED"
             and .adapter.kind == "jest"
             and .isolation.kind == "container"
             and .isolation.level == "CONTAINER"
-          ' "${RUNNER_TEMP}/jest-manifest.json" > /dev/null
+          ' "${RUNNER_TEMP}/jest-manifest.json" > /dev/null; then
+            echo "=== Jest container manifest assertion failed ===" >&2
+            cat "${RUNNER_TEMP}/jest-manifest.json" >&2 || true
+            exit 1
+          fi
           "${BIN}" replay "${RUNNER_TEMP}/jest-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 6. End-to-end `assertledger check` in container for cargo-test + replay
