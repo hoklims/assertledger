@@ -3366,6 +3366,22 @@ fn build_git_regression_campaign_request(
     }))
 }
 
+fn configured_js_runner_config(
+    configured_adapter_obj: Option<&Value>,
+    adapter: &str,
+) -> Option<String> {
+    if !matches!(adapter, "vitest" | "jest") {
+        return None;
+    }
+    configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some(adapter))
+        .and_then(|a| a.get("config"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_git_regression_in_snapshot(
     options: &GitRegressionOptions,
@@ -3395,18 +3411,7 @@ async fn execute_git_regression_in_snapshot(
     let mut total_written = write_revision(snapshot_entries.values().copied(), snapshot)?;
     write_inline_rust_snapshot_hosts(snapshot, inline_rust_plans, &mut total_written)?;
 
-    let configured_vitest_config = configured_adapter_obj
-        .filter(|a| {
-            matches!(
-                a.get("kind").and_then(Value::as_str),
-                Some("vitest" | "jest")
-            )
-        })
-        .and_then(|a| a.get("config"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let configured_vitest_config = configured_js_runner_config(configured_adapter_obj, adapter);
     let configured_cargo_package = configured_adapter_obj
         .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
         .and_then(|a| a.get("package"))
@@ -4237,6 +4242,37 @@ mod second {
         assert_eq!(
             nearest_manifest_in_revision(&entries, "tests/root_test.rs").as_deref(),
             Some("Cargo.toml")
+        );
+    }
+
+    #[test]
+    fn configured_js_runner_config_stays_bound_to_resolved_adapter() {
+        let vitest_cfg = json!({
+            "kind": "vitest",
+            "executable": "vitest",
+            "config": "vitest.config.ts",
+            "baseTestFiles": ["tests/base.test.ts"]
+        });
+        let jest_cfg = json!({
+            "kind": "jest",
+            "executable": "jest",
+            "config": "jest.config.cjs",
+            "baseTestFiles": ["tests/base.test.js"]
+        });
+
+        assert_eq!(
+            configured_js_runner_config(Some(&vitest_cfg), "vitest").as_deref(),
+            Some("vitest.config.ts")
+        );
+        assert_eq!(configured_js_runner_config(Some(&vitest_cfg), "jest"), None);
+        assert_eq!(
+            configured_js_runner_config(Some(&jest_cfg), "jest").as_deref(),
+            Some("jest.config.cjs")
+        );
+        assert_eq!(configured_js_runner_config(Some(&jest_cfg), "vitest"), None);
+        assert_eq!(
+            configured_js_runner_config(Some(&jest_cfg), "node-test"),
+            None
         );
     }
 }

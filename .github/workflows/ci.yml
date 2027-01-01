@@ -526,7 +526,11 @@ jobs:
           git -C "${JEST_REPO}" config user.email "ci@assertledger.local"
           git -C "${JEST_REPO}" config commit.gpgsign false
           printf '{"name":"jest-ci","devDependencies":{"jest":"^29.7.0"}}\n' > "${JEST_REPO}/package.json"
-          printf 'module.exports.multiply = function multiply(a, b) { return a + b; };\n' > "${JEST_REPO}/src/calc.js"
+          cat > "${JEST_REPO}/src/calc.js" <<'EOF'
+          module.exports.multiply = function multiply(a, b) { return a + b; };
+          module.exports.parsePositive = async function parsePositive(n) { return n; };
+          module.exports.fetchDoubled = async function fetchDoubled() { throw new Error("boom"); };
+          EOF
           cat > "${JEST_REPO}/tests/base.test.js" <<'EOF'
           test("base passes", () => { expect(2 + 2).toBe(4); });
           EOF
@@ -534,15 +538,30 @@ jobs:
           git -C "${JEST_REPO}" commit -q -m "bug"
           BEFORE_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
 
-          printf 'module.exports.multiply = function multiply(a, b) { return a * b; };\n' > "${JEST_REPO}/src/calc.js"
+          cat > "${JEST_REPO}/src/calc.js" <<'EOF'
+          module.exports.multiply = function multiply(a, b) { return a * b; };
+          module.exports.parsePositive = async function parsePositive(n) {
+            if (n <= 0) throw new Error("invalid");
+            return n;
+          };
+          module.exports.fetchDoubled = async function fetchDoubled(n) { return n * 2; };
+          EOF
           cat > "${JEST_REPO}/tests/regression.test.js" <<'EOF'
           const fs = require("node:fs");
-          const { multiply } = require("../src/calc.js");
+          const { multiply, parsePositive, fetchDoubled } = require("../src/calc.js");
 
           test("regression catches bug inside isolated jest container", () => {
             expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
             expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
             expect(multiply(6, 7)).toBe(42);
+          });
+
+          test("regression catches promise resolving instead of rejecting", async () => {
+            await expect(parsePositive(-1)).rejects.toThrow("invalid");
+          });
+
+          test("regression catches promise rejecting instead of resolving", async () => {
+            await expect(fetchDoubled(21)).resolves.toBe(42);
           });
           EOF
           git -C "${JEST_REPO}" add -A

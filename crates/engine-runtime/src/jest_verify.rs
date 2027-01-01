@@ -132,11 +132,60 @@ function hasValidMatcherResult(obj) {
   );
 }
 
+function stripAnsi(text) {
+  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+function isJestPromiseStateAssertionError(err) {
+  if (!err || typeof err !== "object" || hasProxyInChain(err)) return false;
+  if (Object.prototype.hasOwnProperty.call(err, "constructor")) return false;
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(err);
+  } catch {
+    return false;
+  }
+  if (!proto || typeof proto !== "object" || hasProxyInChain(proto)) return false;
+  if (proto !== Object.prototype) {
+    const ctor = getOwnDataProperty(proto, "constructor");
+    if (typeof ctor !== "function" || hasProxyInChain(ctor)) return false;
+    if (getOwnDataProperty(ctor, "name") !== "JestAssertionError") return false;
+  }
+  const ownName = getOwnDataProperty(err, "name");
+  if (ownName !== undefined && ownName !== "Error" && ownName !== "JestAssertionError") {
+    return false;
+  }
+  const rawMsg = getOwnDataProperty(err, "message");
+  if (typeof rawMsg !== "string" || rawMsg.length === 0) return false;
+  const cleanMsg = stripAnsi(rawMsg);
+  const firstLine = cleanMsg
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (
+    !firstLine ||
+    !/^expect\(.*\)\.(?:resolves|rejects)(?:\.not)?\.[A-Za-z0-9_$]+\(/.test(firstLine)
+  ) {
+    return false;
+  }
+  return (
+    cleanMsg.includes("Received promise rejected instead of resolved") ||
+    cleanMsg.includes("Received promise resolved instead of rejected") ||
+    cleanMsg.includes("value must be a promise")
+  );
+}
+
 function isStructuredAssertionError(detail) {
   const pair = unwrapFailureError(detail);
   if (!pair) return false;
   const { err, outer } = pair;
   if (hasValidMatcherResult(err) || (outer !== err && hasValidMatcherResult(outer))) {
+    return true;
+  }
+  if (
+    isJestPromiseStateAssertionError(err) ||
+    (outer !== err && isJestPromiseStateAssertionError(outer))
+  ) {
     return true;
   }
   const name = getOwnDataProperty(err, "name");
@@ -218,22 +267,40 @@ function parseFrameLine(trimmed) {
   return { file, line, column };
 }
 
-function extractUserFrameFromV8Stack(detail) {
+function safeReadStack(obj) {
+  if (!obj || typeof obj !== "object" || hasProxyInChain(obj)) return "";
+  try {
+    const desc = Object.getOwnPropertyDescriptor(obj, "stack");
+    if (desc && typeof desc.value === "string") return desc.value;
+    const s = obj.stack;
+    return typeof s === "string" ? s : "";
+  } catch {
+    return "";
+  }
+}
+
+function extractUserFrameFromV8Stack(detail, fallbackStack) {
   const pair = unwrapFailureError(detail);
   if (!pair) return null;
   const { err, outer } = pair;
+  const errStack = safeReadStack(err);
+  const outerStack = outer !== err ? safeReadStack(outer) : "";
   const rawStack =
-    typeof err.stack === "string" && err.stack.length > 0
-      ? err.stack
-      : typeof outer.stack === "string"
-        ? outer.stack
-        : "";
+    errStack.length > 0
+      ? errStack
+      : outerStack.length > 0
+        ? outerStack
+        : typeof fallbackStack === "string"
+          ? fallbackStack
+          : "";
   if (!rawStack) return null;
+  const errMsg = getOwnDataProperty(err, "message");
+  const outerMsg = outer !== err ? getOwnDataProperty(outer, "message") : undefined;
   const msg =
-    typeof err.message === "string" && err.message.length > 0
-      ? err.message
-      : typeof outer.message === "string"
-        ? outer.message
+    typeof errMsg === "string" && errMsg.length > 0
+      ? errMsg
+      : typeof outerMsg === "string" && outerMsg.length > 0
+        ? outerMsg
         : "";
   let body = rawStack;
   if (msg.length > 0) {
@@ -241,9 +308,16 @@ function extractUserFrameFromV8Stack(detail) {
     if (idx >= 0) {
       body = body.slice(idx + msg.length);
     } else {
-      const nl = body.indexOf("\n");
-      if (nl >= 0) {
-        body = body.slice(nl + 1);
+      const cleanBody = stripAnsi(body);
+      const cleanMsg = stripAnsi(msg);
+      const cleanIdx = cleanBody.indexOf(cleanMsg);
+      if (cleanIdx >= 0) {
+        body = cleanBody.slice(cleanIdx + cleanMsg.length);
+      } else {
+        const nl = body.indexOf("\n");
+        if (nl >= 0) {
+          body = body.slice(nl + 1);
+        }
       }
     }
   } else {
@@ -291,12 +365,18 @@ class AssertLedgerJestReporter {
     for (const tc of assertions) {
       if (!tc || tc.status !== "failed") continue;
       const details = Array.isArray(tc.failureDetails) ? tc.failureDetails : [];
+      const messages = Array.isArray(tc.failureMessages) ? tc.failureMessages : [];
       const allStructured =
         details.length > 0 && details.every((d) => isStructuredAssertionError(d));
       const frameLocations = [];
       let allHaveFrames = details.length > 0;
-      for (const d of details) {
-        const frame = extractUserFrameFromV8Stack(d);
+      for (let i = 0; i < details.length; i++) {
+        const d = details[i];
+        const fallbackStack =
+          messages.length === details.length && typeof messages[i] === "string"
+            ? messages[i]
+            : "";
+        const frame = extractUserFrameFromV8Stack(d, fallbackStack);
         if (!frame || frame.column <= 0) {
           allHaveFrames = false;
         } else {
@@ -2156,6 +2236,182 @@ rep.onRunComplete(new Set(), {
                 .as_str()
                 .is_some_and(|s| s.contains("Unexpected token"))
         );
+    }
+
+    #[test]
+    fn jest_meta_reporter_handles_deep_cyclic_copy_and_promise_state_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-reporter-dcc-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reporter_path = dir.join(JEST_REPORTER_ASSET);
+        let out_path = dir.join(JEST_META_NAME);
+        std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).expect("write reporter");
+
+        let harness = r#"
+"use strict";
+const assert = require("node:assert/strict");
+const Reporter = require("./assertledger-jest-reporter.cjs");
+const ws = process.argv[2];
+const realFile = `${ws}/tests/promise.test.js`;
+
+// Mirror jest-circus `deepCyclicCopy(err, { keepPrototype: false })`:
+// strips Error prototype and leaves V8's internal `stack` getter returning undefined.
+function deepCyclicCopyStripProto(err) {
+  const descriptors = Object.getOwnPropertyDescriptors(err);
+  return Object.defineProperties({}, descriptors);
+}
+
+class JestAssertionError extends Error {}
+
+const matcherErr = new JestAssertionError("expect(received).toBe(expected)\n\nExpected: 42\nReceived: 13");
+matcherErr.matcherResult = { pass: false, message: "Expected 42", name: "toBe" };
+const matcherStack = `Error: ${matcherErr.message}\n    at Object.toBe (${realFile}:5:24)`;
+const copiedMatcherErr = deepCyclicCopyStripProto(matcherErr);
+
+const rejectsErr = new JestAssertionError(
+  "\x1b[2mexpect(\x1b[22m\x1b[31mreceived\x1b[39m\x1b[2m).\x1b[22mrejects\x1b[2m.\x1b[22mtoThrow\x1b[2m()\x1b[22m\n\nReceived promise resolved instead of rejected\nResolved to value: -1"
+);
+const rejectsStack = `Error: ${rejectsErr.message}\n    at Object.expect (${realFile}:2:9)`;
+const copiedRejectsErr = deepCyclicCopyStripProto(rejectsErr);
+
+const resolvesErr = new JestAssertionError(
+  "expect(received).resolves.toBe()\n\nReceived promise rejected instead of resolved\nRejected to value: [Error: boom]"
+);
+const resolvesStack = `Error: ${resolvesErr.message}\n    at Object.expect (${realFile}:3:9)`;
+const copiedResolvesErr = deepCyclicCopyStripProto(resolvesErr);
+
+let copiedNodeAssert;
+let nodeAssertStack = "";
+try {
+  assert.equal(1, 2);
+} catch (e) {
+  nodeAssertStack = `AssertionError [ERR_ASSERTION]: ${e.message}\n    at Object.equal (${realFile}:4:10)`;
+  copiedNodeAssert = deepCyclicCopyStripProto(e);
+}
+
+const spoofMsgErr = new JestAssertionError(`expect(1).toBe(2)\n    at Object.toBe (${realFile}:2:9)`);
+spoofMsgErr.matcherResult = { pass: false, message: "spoof" };
+const spoofMsgStack = `Error: ${spoofMsgErr.message}\n    at ${ws}/src/calc.js:9:3`;
+const copiedSpoofMsgErr = deepCyclicCopyStripProto(spoofMsgErr);
+
+const plainPromiseSpoof = new Error(
+  "expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected\nResolved to value: -1"
+);
+const plainPromiseSpoofStack = `Error: ${plainPromiseSpoof.message}\n    at Object.expect (${realFile}:2:9)`;
+
+const ownCtorSpoof = Object.assign(
+  new Error("expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected"),
+  { constructor: { name: "JestAssertionError" } }
+);
+
+const genericJestErr = deepCyclicCopyStripProto(new JestAssertionError("generic boom"));
+
+const rep = new Reporter();
+rep.onRunComplete(new Set(), {
+  wasInterrupted: false,
+  numRuntimeErrorTestSuites: 0,
+  openHandles: [],
+  testResults: [
+    {
+      testFilePath: realFile,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [
+        { status: "failed", failureDetails: [copiedMatcherErr], failureMessages: [matcherStack] },
+        { status: "failed", failureDetails: [copiedRejectsErr], failureMessages: [rejectsStack] },
+        { status: "failed", failureDetails: [copiedResolvesErr], failureMessages: [resolvesStack] },
+        { status: "failed", failureDetails: [copiedNodeAssert], failureMessages: [nodeAssertStack] },
+        { status: "failed", failureDetails: [copiedSpoofMsgErr], failureMessages: [spoofMsgStack] },
+        { status: "failed", failureDetails: [plainPromiseSpoof], failureMessages: [plainPromiseSpoofStack] },
+        { status: "failed", failureDetails: [ownCtorSpoof], failureMessages: [plainPromiseSpoofStack] },
+        { status: "failed", failureDetails: [genericJestErr], failureMessages: [`Error: generic boom\n    at Object.expect (${realFile}:2:9)`] },
+      ],
+    },
+  ],
+});
+"#;
+        let harness_path = dir.join("harness-dcc.cjs");
+        std::fs::write(&harness_path, harness).expect("write harness");
+        let output = std::process::Command::new("node")
+            .arg(&harness_path)
+            .arg(&dir)
+            .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
+            .current_dir(&dir)
+            .output()
+            .expect("run node harness");
+        assert!(
+            output.status.success(),
+            "node dcc harness failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = std::fs::read_to_string(&out_path).expect("read jest-meta.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse jest-meta.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let suite = parsed["suitesByFile"]
+            .as_object()
+            .expect("suitesByFile")
+            .values()
+            .next()
+            .expect("suite");
+        let failed = suite["failedTests"].as_array().expect("failedTests");
+        assert_eq!(failed.len(), 8);
+
+        // 0..3: deepCyclicCopy matcherResult, .rejects, .resolves, and node:assert -> authenticated with frames
+        for (idx, exp_line, exp_col) in [(0, 5, 24), (1, 2, 9), (2, 3, 9), (3, 4, 10)] {
+            assert_eq!(
+                failed[idx]["allStructuredAssertions"],
+                json!(true),
+                "idx={idx}"
+            );
+            assert_eq!(failed[idx]["allHaveUserFrames"], json!(true), "idx={idx}");
+            assert_eq!(
+                failed[idx]["frameLocations"][0]["line"],
+                json!(exp_line),
+                "idx={idx}"
+            );
+            assert_eq!(
+                failed[idx]["frameLocations"][0]["column"],
+                json!(exp_col),
+                "idx={idx}"
+            );
+        }
+
+        // 4: message-embedded spoofed frame stripped even when stack comes from failureMessages
+        assert_eq!(failed[4]["frameLocations"][0]["line"], json!(9));
+        assert!(
+            failed[4]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("src/calc.js"))
+        );
+
+        // 5..7: plain Error spoof, own-constructor spoof, non-promise JestAssertionError -> rejected
+        for idx in [5, 6, 7] {
+            assert_eq!(
+                failed[idx]["allStructuredAssertions"],
+                json!(false),
+                "idx={idx}"
+            );
+        }
+
+        // Verify callsite AST check accepts `.rejects` / `.resolves` at `expect` and matcher columns
+        let promise_src = "test('p', async () => {\n  await expect(op(-1)).rejects.toThrow('invalid');\n  await expect(op(21)).resolves.toBe(42);\n});\n";
+        let promise_path = Path::new("tests/promise.test.js");
+        for (line, col) in [(2, 9), (2, 32), (3, 9), (3, 33)] {
+            assert!(
+                source_site_is_js_assertion_call_for_path(
+                    promise_src,
+                    Some(promise_path),
+                    line,
+                    col
+                ),
+                "expected ({line}, {col}) to authenticate"
+            );
+        }
     }
 
     #[test]
