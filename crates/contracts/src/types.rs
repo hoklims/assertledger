@@ -364,7 +364,7 @@ pub struct PytestAdapter {
     pub extra_args: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum AdapterV7 {
     NodeTest(NodeTestAdapter),
@@ -375,6 +375,49 @@ pub enum AdapterV7 {
     Vitest(VitestAdapter),
     Jest(JestAdapter),
     Pytest(PytestAdapter),
+}
+
+impl<'de> Deserialize<'de> for AdapterV7 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value
+            .as_object()
+            .and_then(|map| map.get("kind"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            "node-test" => serde_json::from_value(value)
+                .map(Self::NodeTest)
+                .map_err(serde::de::Error::custom),
+            "testforge-command" => serde_json::from_value(value)
+                .map(Self::StructuredCommand)
+                .map_err(serde::de::Error::custom),
+            "bun-test" => serde_json::from_value(value)
+                .map(Self::BunTest)
+                .map_err(serde::de::Error::custom),
+            "bun-test-designated" => serde_json::from_value(value)
+                .map(Self::BunDesignated)
+                .map_err(serde::de::Error::custom),
+            "cargo-test" => serde_json::from_value(value)
+                .map(Self::CargoTest)
+                .map_err(serde::de::Error::custom),
+            "vitest" => serde_json::from_value(value)
+                .map(Self::Vitest)
+                .map_err(serde::de::Error::custom),
+            "jest" => serde_json::from_value(value)
+                .map(Self::Jest)
+                .map_err(serde::de::Error::custom),
+            "pytest" => serde_json::from_value(value)
+                .map(Self::Pytest)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown AdapterV7 kind: {other}"
+            ))),
+        }
+    }
 }
 
 impl AdapterV7 {

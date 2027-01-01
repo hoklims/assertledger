@@ -1517,3 +1517,100 @@ fn repository_init_v5_supports_jest_and_pytest_and_preserves_v4_rejection() {
         );
     }
 }
+
+#[test]
+fn adapter_v7_serde_roundtrip_dispatches_on_kind_for_all_variants() {
+    use assertledger_contracts::types::{
+        AdapterV7, JestAdapter, PytestAdapter, RepositoryInitConfigV5, VerificationRequestV7,
+    };
+
+    let jest_req_val = valid_v7_request(json!({
+        "kind": "jest",
+        "executable": "node",
+        "baseTestFiles": ["tests/base.test.js"],
+        "config": "config/jest.config.cjs"
+    }));
+    let jest_req: VerificationRequestV7 = serde_json::from_value(jest_req_val.clone()).unwrap();
+    assert_eq!(jest_req.adapter.kind(), "jest");
+    assert_eq!(
+        jest_req.adapter,
+        AdapterV7::Jest(JestAdapter {
+            kind: "jest".to_string(),
+            executable: "node".to_string(),
+            base_test_files: vec!["tests/base.test.js".to_string()],
+            config: Some("config/jest.config.cjs".to_string()),
+        })
+    );
+    let jest_roundtrip = serde_json::to_value(&jest_req).unwrap();
+    assert_eq!(jest_roundtrip["adapter"], jest_req_val["adapter"]);
+
+    let pytest_req_val = valid_v7_request(json!({
+        "kind": "pytest",
+        "executable": "python3",
+        "baseTestFiles": ["tests/test_base.py"],
+        "extraArgs": ["-v", "-m", "not slow"]
+    }));
+    let pytest_req: VerificationRequestV7 = serde_json::from_value(pytest_req_val.clone()).unwrap();
+    assert_eq!(pytest_req.adapter.kind(), "pytest");
+    assert_eq!(
+        pytest_req.adapter,
+        AdapterV7::Pytest(PytestAdapter {
+            kind: "pytest".to_string(),
+            executable: "python3".to_string(),
+            base_test_files: vec!["tests/test_base.py".to_string()],
+            extra_args: Some(vec![
+                "-v".to_string(),
+                "-m".to_string(),
+                "not slow".to_string(),
+            ]),
+        })
+    );
+    let pytest_roundtrip = serde_json::to_value(&pytest_req).unwrap();
+    assert_eq!(pytest_roundtrip["adapter"], pytest_req_val["adapter"]);
+
+    let init_cfg_val = json!({
+        "schemaVersion": "5.0.0",
+        "repository": { "root": ".", "exclude": [".git"] },
+        "packageManager": "uv",
+        "framework": "pytest",
+        "testCommand": { "executable": "pytest", "arguments": ["-q"] },
+        "adapter": {
+            "kind": "pytest",
+            "executable": "pytest",
+            "baseTestFiles": ["tests/calc_test.py"],
+            "extraArgs": ["-v"]
+        },
+        "candidateRoots": ["tests/candidates"]
+    });
+    let init_cfg: RepositoryInitConfigV5 = serde_json::from_value(init_cfg_val.clone()).unwrap();
+    assert_eq!(init_cfg.adapter.kind(), "pytest");
+    assert_eq!(
+        serde_json::to_value(&init_cfg).unwrap()["adapter"],
+        init_cfg_val["adapter"]
+    );
+
+    let vitest_val = json!({
+        "kind": "vitest",
+        "executable": "vitest",
+        "baseTestFiles": ["tests/a.test.ts"],
+        "config": "vitest.config.ts"
+    });
+    let vitest: AdapterV7 = serde_json::from_value(vitest_val.clone()).unwrap();
+    assert_eq!(vitest.kind(), "vitest");
+    assert_eq!(serde_json::to_value(&vitest).unwrap(), vitest_val);
+
+    let bun_val = json!({
+        "kind": "bun-test",
+        "executable": "bun",
+        "baseTestFiles": ["tests/a.test.ts"]
+    });
+    let bun: AdapterV7 = serde_json::from_value(bun_val).unwrap();
+    assert_eq!(bun.kind(), "bun-test");
+
+    let unknown = json!({
+        "kind": "unknown-runner",
+        "executable": "x",
+        "baseTestFiles": ["tests/a.test.js"]
+    });
+    assert!(serde_json::from_value::<AdapterV7>(unknown).is_err());
+}
