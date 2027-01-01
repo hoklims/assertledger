@@ -420,6 +420,8 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 def _bootstrap():
+    import _hashlib as _al_c_hashlib
+    import _json as _al_c_json
     import atexit as _al_atexit
     import builtins as _al_builtins
     import hashlib as _al_hashlib
@@ -429,24 +431,75 @@ def _bootstrap():
     import posixpath as _al_posixpath
     import socket as _al_socket
     import sys as _al_sys
+    import unittest as _al_unittest
 
-    # Capture true built-in & pytest exception identities BEFORE any conftest/test code runs.
+    # Capture pure-C immutable primitives BEFORE any conftest/test code runs so monkey-patching
+    # mutable module attributes (`hmac.new`, `hashlib.sha256`, `json.dumps`, `os.write`, etc.)
+    # can NEVER intercept `_ipc_key`, alter JSON serialization, or hijack IPC writes.
     _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
     _REAL_BASE_EXCEPTION = _al_builtins.BaseException
     _REAL_TYPE = _al_builtins.type
     _REAL_ISINSTANCE = _al_builtins.isinstance
     _REAL_OPEN = _al_builtins.open
+    _REAL_INT = _al_builtins.int
+    _REAL_BOOL = _al_builtins.bool
+    _REAL_STR = _al_builtins.str
+    _REAL_BYTES = _al_builtins.bytes
+    _REAL_MEMORYVIEW = _al_builtins.memoryview
     _REAL_AUDIT = _al_sys.audit
     _REAL_GETFRAME = _al_sys._getframe
+    _REAL_HMAC_DIGEST = _al_c_hashlib.hmac_digest
+    _REAL_BYTES_HEX = _REAL_BYTES.hex
+    _REAL_STR_ENCODE = _REAL_STR.encode
+    _REAL_STR_JOIN = "".join
+    _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
+        None,
+        None,
+        _al_c_json.encode_basestring_ascii,
+        None,
+        ":",
+        ",",
+        False,
+        False,
+        False,
+    )
+    _REAL_OS_WRITE = _al_os.write
+    _REAL_OS_CLOSE = _al_os.close
+    _REAL_OS_FSYNC = _al_os.fsync
+    _REAL_OS_GETCWD = _al_os.getcwd
+    _REAL_OS_FSDECODE = _al_os.fsdecode
+    _REAL_OS_PATH_REALPATH = _al_os.path.realpath
+    _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
+    _REAL_OS_PATH_JOIN = _al_os.path.join
+    _REAL_OS_PATH_DIRNAME = _al_os.path.dirname
+    _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
+    _REAL_SOCK_SENDALL = _al_socket.socket.sendall
+    _REAL_SOCK_CLOSE = _al_socket.socket.close
+    _REAL_HMAC_NEW = _al_hmac.new
+    _REAL_HASHLIB_SHA256 = _al_hashlib.sha256
+    _REAL_JSON_DUMPS = _al_json.dumps
+
+    _TRUSTED_ASSERT_DIRS = []
+
+    def _add_trusted_dir(mod_obj):
+        mod_file = getattr(mod_obj, "__file__", None)
+        if _REAL_ISINSTANCE(mod_file, _REAL_STR) and mod_file:
+            try:
+                d = _REAL_OS_PATH_DIRNAME(_REAL_OS_PATH_REALPATH(mod_file))
+                if d and d not in _TRUSTED_ASSERT_DIRS:
+                    _TRUSTED_ASSERT_DIRS.append(d)
+            except Exception:
+                pass
+
+    _add_trusted_dir(_al_unittest)
 
     try:
-        from _pytest.outcomes import Failed as _REAL_PYTEST_FAILED
+        import _pytest.outcomes as _al_pytest_outcomes_mod
+        _REAL_PYTEST_FAILED = getattr(_al_pytest_outcomes_mod, "Failed", None)
+        _REAL_PYTEST_EXIT = getattr(_al_pytest_outcomes_mod, "Exit", None)
+        _add_trusted_dir(_al_pytest_outcomes_mod)
     except Exception:
         _REAL_PYTEST_FAILED = None
-
-    try:
-        from _pytest.outcomes import Exit as _REAL_PYTEST_EXIT
-    except Exception:
         _REAL_PYTEST_EXIT = None
 
     try:
@@ -455,6 +508,7 @@ def _bootstrap():
         _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
         _REAL_PYTEST_APPROX = getattr(_al_pytest_mod, "approx", None)
         _hookimpl = getattr(_al_pytest_mod, "hookimpl", None)
+        _add_trusted_dir(_al_pytest_mod)
     except Exception:
         _al_pytest_mod = None
         _REAL_PYTEST_FAIL = None
@@ -504,16 +558,27 @@ def _bootstrap():
     _protected_fds = set()
 
     def _write_all_fd(fd, data):
-        view = memoryview(data)
+        view = _REAL_MEMORYVIEW(data)
         while view:
-            n = _al_os.write(fd, view)
+            n = _REAL_OS_WRITE(fd, view)
             if n <= 0:
                 raise OSError("short write")
             view = view[n:]
 
     if _init_fd_raw.isdigit() and _res_fd_raw.isdigit():
         _init_fd = int(_init_fd_raw)
-        _res_fd = int(_res_fd_raw)
+        _raw_res_fd = int(_res_fd_raw)
+        _res_fd = _raw_res_fd
+        if _al_os.name == "posix":
+            try:
+                import fcntl as _al_fcntl
+                _dup_cmd = getattr(_al_fcntl, "F_DUPFD_CLOEXEC", getattr(_al_fcntl, "F_DUPFD", None))
+                if _dup_cmd is not None:
+                    _high_fd = _al_fcntl.fcntl(_raw_res_fd, _dup_cmd, 900)
+                    _REAL_OS_CLOSE(_raw_res_fd)
+                    _res_fd = _high_fd
+            except Exception:
+                _res_fd = _raw_res_fd
         _protected_fds.add(_res_fd)
         try:
             _al_os.set_inheritable(_res_fd, False)
@@ -584,39 +649,41 @@ def _bootstrap():
                 _direct_out_fd = None
 
     _in_audit = [False]
+    _OS_SEP = _al_os.sep
+    _is_posix = _al_os.name == "posix"
 
     def _clean_norm(s):
         s = s.replace("\\", "/")
         if s.startswith("//?/"):
             s = s[4:]
-        if _al_os.name == "posix":
+        if _is_posix:
             if not s.startswith("/"):
                 try:
-                    cwd = _al_os.getcwd().replace("\\", "/")
+                    cwd = _REAL_OS_GETCWD().replace("\\", "/")
                 except Exception:
                     cwd = _WORKSPACE_ROOT.replace("\\", "/")
                 s = cwd.rstrip("/") + "/" + s
-            return _al_posixpath.normpath(s)
+            return _REAL_POSIXPATH_NORMPATH(s)
         if not (s.startswith("/") or (len(s) >= 2 and s[1] == ":")):
             try:
-                cwd = _al_os.getcwd().replace("\\", "/")
+                cwd = _REAL_OS_GETCWD().replace("\\", "/")
             except Exception:
                 cwd = _WORKSPACE_ROOT.replace("\\", "/")
             s = cwd.rstrip("/") + "/" + s
-        return _al_posixpath.normpath(s).lower()
+        return _REAL_POSIXPATH_NORMPATH(s).lower()
 
     def _audit_candidate_paths(raw_path):
-        if _REAL_ISINSTANCE(raw_path, int):
+        if _REAL_ISINSTANCE(raw_path, _REAL_INT):
             return ()
         try:
-            s = _al_os.fsdecode(raw_path)
+            s = _REAL_OS_FSDECODE(raw_path)
         except Exception:
             return ()
         out = [_clean_norm(s)]
         if not _in_audit[0]:
             _in_audit[0] = True
             try:
-                real = _al_os.path.realpath(s)
+                real = _REAL_OS_PATH_REALPATH(s)
                 rn = _clean_norm(real)
                 if rn != out[0]:
                     out.append(rn)
@@ -631,16 +698,15 @@ def _bootstrap():
         for _p in _audit_candidate_paths(_out_dir_raw):
             if _p:
                 _out_dir_norms.add(_p)
-    _is_posix = _al_os.name == "posix"
 
     def _is_within_workspace(real_file, ws_root):
         if not real_file or not ws_root:
             return False
-        norm_f = _al_os.path.normcase(real_file)
-        norm_w = _al_os.path.normcase(ws_root).rstrip("/\\")
+        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
+        norm_w = _REAL_OS_PATH_NORMCASE(ws_root).rstrip("/\\")
         if norm_f == norm_w:
             return False
-        if not (norm_f.startswith(norm_w + _al_os.sep) or norm_f.startswith(norm_w + "/")):
+        if not (norm_f.startswith(norm_w + _OS_SEP) or norm_f.startswith(norm_w + "/")):
             return False
         low = norm_f.replace("\\", "/")
         if (
@@ -653,21 +719,21 @@ def _bootstrap():
         return True
 
     def _is_untrusted_code_filename(filename):
-        if not _REAL_ISINSTANCE(filename, str) or not filename:
+        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
             return True
         if filename.startswith("<"):
             return True
         try:
-            real_f = _al_os.path.realpath(filename)
+            real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
             real_f = filename
         return _is_within_workspace(real_f, _WORKSPACE_ROOT)
 
     def _is_plugin_filename(filename):
-        if not _PLUGIN_FILE or not _REAL_ISINSTANCE(filename, str) or not filename:
+        if not _PLUGIN_FILE or not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
             return False
         try:
-            return _al_os.path.normcase(_al_os.path.realpath(filename)) == _al_os.path.normcase(_PLUGIN_FILE)
+            return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(_PLUGIN_FILE)
         except Exception:
             return False
 
@@ -724,6 +790,16 @@ def _bootstrap():
             _STATE["tampered"] = True
         if _al_sys.audit is not _REAL_AUDIT:
             _STATE["tampered"] = True
+        if _al_hmac.new is not _REAL_HMAC_NEW:
+            _STATE["tampered"] = True
+        if _al_hashlib.sha256 is not _REAL_HASHLIB_SHA256:
+            _STATE["tampered"] = True
+        if _al_json.dumps is not _REAL_JSON_DUMPS:
+            _STATE["tampered"] = True
+        if _al_os.write is not _REAL_OS_WRITE or _al_os.close is not _REAL_OS_CLOSE:
+            _STATE["tampered"] = True
+        if _al_os.path.realpath is not _REAL_OS_PATH_REALPATH:
+            _STATE["tampered"] = True
         if _al_pytest_mod is not None:
             if _al_sys.modules.get("pytest") is not _al_pytest_mod:
                 _STATE["tampered"] = True
@@ -734,34 +810,44 @@ def _bootstrap():
             if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
                 _STATE["tampered"] = True
 
+    def _is_trusted_assert_framework_file(real_file):
+        if not real_file or _is_within_workspace(real_file, _WORKSPACE_ROOT):
+            return False
+        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
+        for td in _TRUSTED_ASSERT_DIRS:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f.startswith(norm_d + _al_os.sep) or norm_f.startswith(norm_d + "/"):
+                return True
+        return False
+
     def _resolve_item_file(item):
         raw = getattr(item, "path", None) or getattr(item, "fspath", None)
         if raw is not None:
             try:
-                return _al_os.path.realpath(str(raw))
+                return _REAL_OS_PATH_REALPATH(_REAL_STR(raw))
             except Exception:
-                return str(raw)
+                return _REAL_STR(raw)
         nodeid = getattr(item, "nodeid", "") or ""
         file_part = nodeid.split("::", 1)[0]
         if file_part:
-            return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
+            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, file_part))
         return ""
 
     def _resolve_report_file(report):
         raw = getattr(report, "fspath", None) or getattr(report, "path", None)
         if raw:
             try:
-                return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, str(raw)))
+                return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, _REAL_STR(raw)))
             except Exception:
-                return str(raw)
+                return _REAL_STR(raw)
         nodeid = getattr(report, "nodeid", "") or ""
         file_part = nodeid.split("::", 1)[0]
         if file_part:
-            return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
+            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(_WORKSPACE_ROOT, file_part))
         return ""
 
-    def _deepest_workspace_frame(tb):
-        deepest = None
+    def _origin_workspace_frame(tb):
+        frames = []
         cur = tb
         hops = 0
         while cur is not None and hops < 512:
@@ -770,20 +856,31 @@ def _bootstrap():
             code = getattr(frame, "f_code", None) if frame is not None else None
             filename = getattr(code, "co_filename", None) if code is not None else None
             lineno = getattr(cur, "tb_lineno", 0)
-            if _REAL_ISINSTANCE(filename, str) and filename and not filename.startswith("<"):
+            try:
+                line_int = _REAL_INT(lineno)
+            except Exception:
+                line_int = 0
+            if _REAL_ISINSTANCE(filename, _REAL_STR) and filename and not filename.startswith("<"):
                 try:
-                    real_file = _al_os.path.realpath(filename)
+                    real_file = _REAL_OS_PATH_REALPATH(filename)
                 except Exception:
                     real_file = filename
-                if _is_within_workspace(real_file, _WORKSPACE_ROOT):
-                    try:
-                        line_int = int(lineno)
-                    except Exception:
-                        line_int = 0
-                    if line_int > 0:
-                        deepest = {"file": real_file, "line": line_int}
+                is_ws = _is_within_workspace(real_file, _WORKSPACE_ROOT)
+                is_fw = _is_trusted_assert_framework_file(real_file)
+                frames.append((real_file, line_int, is_ws, is_fw))
+            else:
+                frames.append(("", line_int, False, False))
             cur = getattr(cur, "tb_next", None)
-        return deepest
+
+        idx = len(frames) - 1
+        while idx >= 0 and frames[idx][3]:
+            idx -= 1
+        if idx < 0:
+            return None
+        real_file, line_int, is_ws, _is_fw = frames[idx]
+        if is_ws and line_int > 0:
+            return {"file": real_file, "line": line_int}
+        return None
 
     def _classify_collection_error(longrepr):
         text = ""
@@ -820,19 +917,21 @@ def _bootstrap():
             "schemaVersion": 2,
             "workspaceRoot": _WORKSPACE_ROOT,
             "exitStatus": _STATE["exitStatus"],
-            "tampered": bool(_STATE["tampered"]),
-            "abortedEarly": bool(_STATE["abortedEarly"]),
-            "internalErrorCount": int(_STATE["internalErrorCount"]),
-            "setupErrorCount": int(_STATE["setupErrorCount"]),
-            "teardownErrorCount": int(_STATE["teardownErrorCount"]),
+            "tampered": _REAL_BOOL(_STATE["tampered"]),
+            "abortedEarly": _REAL_BOOL(_STATE["abortedEarly"]),
+            "internalErrorCount": _REAL_INT(_STATE["internalErrorCount"]),
+            "setupErrorCount": _REAL_INT(_STATE["setupErrorCount"]),
+            "teardownErrorCount": _REAL_INT(_STATE["teardownErrorCount"]),
             "collectedByFile": _STATE["collectedByFile"],
             "executedByFile": _STATE["executedByFile"],
             "collectionErrors": _STATE["collectionErrors"],
             "failedByFile": _STATE["failedByFile"],
         }
-        payload_str = _al_json.dumps(payload_obj)
-        mac_hex = _al_hmac.new(_ipc_key, payload_str.encode("utf-8"), _al_hashlib.sha256).hexdigest()
-        envelope_bytes = _al_json.dumps({"payload": payload_str, "mac": mac_hex}).encode("utf-8")
+        payload_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(payload_obj, 0))
+        payload_bytes = _REAL_STR_ENCODE(payload_str, "utf-8")
+        mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(_ipc_key, payload_bytes, "sha256"))
+        envelope_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"payload": payload_str, "mac": mac_hex}, 0))
+        envelope_bytes = _REAL_STR_ENCODE(envelope_str, "utf-8")
         try:
             if _res_fd is not None:
                 fd = _res_fd
@@ -841,17 +940,17 @@ def _bootstrap():
                     _write_all_fd(fd, envelope_bytes)
                 finally:
                     try:
-                        _al_os.close(fd)
+                        _REAL_OS_CLOSE(fd)
                     except OSError:
                         pass
             elif _ipc_sock is not None:
                 sock = _ipc_sock
                 _ipc_sock = None
                 try:
-                    sock.sendall(envelope_bytes)
+                    _REAL_SOCK_SENDALL(sock, envelope_bytes)
                 finally:
                     try:
-                        sock.close()
+                        _REAL_SOCK_CLOSE(sock)
                     except OSError:
                         pass
             elif _direct_out_fd is not None:
@@ -860,12 +959,12 @@ def _bootstrap():
                 try:
                     _write_all_fd(fd, envelope_bytes)
                     try:
-                        _al_os.fsync(fd)
+                        _REAL_OS_FSYNC(fd)
                     except OSError:
                         pass
                 finally:
                     try:
-                        _al_os.close(fd)
+                        _REAL_OS_CLOSE(fd)
                     except OSError:
                         pass
         except Exception:
@@ -948,7 +1047,7 @@ def _bootstrap():
                             _REAL_PYTEST_FAILED is not None
                             and exc_type is _REAL_PYTEST_FAILED
                         )
-                        frame = _deepest_workspace_frame(getattr(excinfo, "tb", None))
+                        frame = _origin_workspace_frame(getattr(excinfo, "tb", None))
                     _STATE["failedByFile"].setdefault(fp, []).append(
                         {
                             "nodeid": nodeid,
@@ -3133,6 +3232,47 @@ if __name__ == "__main__":
         .await;
         assert_eq!(spoof_audit.outcome, "PROCESS_CRASH");
         assert!(!spoof_audit.attributed);
+
+        // 22. External installed dependency raising `AssertionError` inside `assert dep.calculate() == 0`
+        //     MUST be rejected (non-framework external origin frame) -> PROCESS_CRASH (unattributed).
+        std::fs::create_dir_all(site_dir.join("ext_dep")).unwrap();
+        std::fs::write(
+            site_dir.join("ext_dep/__init__.py"),
+            "def calculate(x):\n    assert x >= 0, 'external dep invariant'\n    return x\n",
+        )
+        .unwrap();
+        let ext_dep_assert = run_case(
+            "external-dep-assert",
+            ok_base,
+            "import ext_dep\ndef test_reg():\n    assert ext_dep.calculate(-5) == 0\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ext_dep_assert.outcome, "PROCESS_CRASH",
+            "external dependency AssertionError must never attribute to candidate: diag={:?}",
+            ext_dep_assert.diagnostic
+        );
+        assert!(!ext_dep_assert.attributed);
+
+        // 23. Monkey-patching `hmac.new`, `hashlib.sha256`, `json.dumps`, and `os.write` before
+        //     session finish CANNOT steal `_ipc_key` or forge metadata (pure-C primitives +
+        //     integrity check reject as PROCESS_CRASH).
+        let hmac_sabotage = run_case(
+            "hmac-module-sabotage",
+            ok_base,
+            "import hashlib, hmac, json, os\ndef test_sabotage():\n    stolen = []\n    orig_new = hmac.new\n    def spy_new(key, msg=None, digestmod=None):\n        stolen.append(key)\n        return orig_new(key, msg, digestmod)\n    hmac.new = spy_new\n    hashlib.sha256 = lambda *a, **k: None\n    json.dumps = lambda *a, **k: '{}'\n    os.write = lambda *a, **k: 0\n    assert 1 == 2\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            hmac_sabotage.outcome, "PROCESS_CRASH",
+            "hmac/hashlib/json/os.write sabotage must fail closed: diag={:?}",
+            hmac_sabotage.diagnostic
+        );
+        assert!(!hmac_sabotage.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }

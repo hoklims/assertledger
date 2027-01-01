@@ -1611,7 +1611,7 @@ fn resolve_adapter_plan(
                 (
                     Some(json!({
                         "kind": "pytest",
-                        "executable": "python3",
+                        "executable": if cfg!(windows) { "python" } else { "python3" },
                         "baseTestFiles": files,
                     })),
                     "pytest",
@@ -2291,6 +2291,10 @@ mod tests {
             "v5 pytest init lock must pass strict contracts schema: {lock_val}"
         );
         assert_eq!(cfg_val["adapter"]["kind"], "pytest");
+        assert_eq!(
+            cfg_val["adapter"]["executable"],
+            if cfg!(windows) { "python" } else { "python3" }
+        );
         assert_eq!(
             cfg_val["adapter"]["baseTestFiles"],
             json!(["tests/calc_test.py", "tests/test_calc.py"])

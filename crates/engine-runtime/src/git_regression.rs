@@ -3195,6 +3195,25 @@ fn append_inline_rust_world_overlays(
     Ok(())
 }
 
+fn resolve_git_regression_pytest_executable(
+    configured_pytest_exec: Option<&str>,
+    is_container: bool,
+) -> &str {
+    if is_container {
+        match configured_pytest_exec {
+            Some("python" | "python3") | None => "python3",
+            Some(other) => other,
+        }
+    } else if cfg!(windows) {
+        match configured_pytest_exec {
+            Some("python3") | None => "python",
+            Some(other) => other,
+        }
+    } else {
+        configured_pytest_exec.unwrap_or("python3")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_git_regression_campaign_request(
     snapshot: &Path,
@@ -3244,12 +3263,8 @@ fn build_git_regression_campaign_request(
         }
         Value::Object(m)
     } else if is_pytest {
-        let default_py_exec = if is_container || !cfg!(windows) {
-            "python3"
-        } else {
-            "python"
-        };
-        let py_exec = configured_pytest_exec.unwrap_or(default_py_exec);
+        let py_exec =
+            resolve_git_regression_pytest_executable(configured_pytest_exec, is_container);
         let mut m = serde_json::Map::new();
         m.insert("kind".to_string(), json!("pytest"));
         m.insert("executable".to_string(), json!(py_exec));

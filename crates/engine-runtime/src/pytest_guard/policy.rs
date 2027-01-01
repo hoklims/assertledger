@@ -45,6 +45,10 @@ const PROTECTED_MODULE_EXACT: &[&str] = &[
     "unittest.case",
     "_assertledger_pytest_plugin",
     "_assertledger_pytest_runner",
+    "hmac",
+    "hashlib",
+    "_hashlib",
+    "_json",
 ];
 
 const PROTECTED_ENV_KEYS: &[&str] = &[
