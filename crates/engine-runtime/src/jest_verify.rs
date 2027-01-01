@@ -623,11 +623,6 @@ function collectMinimalUnixReadAllows(modulePath, childEnv, isContainer) {
   } else {
     addIfSafe(process.cwd());
     addIfSafe(os.tmpdir());
-    if (process.platform === "darwin") {
-      for (const macDir of ["/var", "/private/var", "/private/tmp", "/opt"]) {
-        if (fs.existsSync(macDir)) addIfSafe(macDir);
-      }
-    }
   }
   const flags = [];
   for (const dir of allowed) {
@@ -685,7 +680,7 @@ function buildWorkerSandboxExecArgv(modulePath, existingExecArgv, childEnv) {
       ...cleaned,
     ];
   }
-  if (permFlag && process.platform !== "win32") {
+  if (permFlag && process.platform === "linux") {
     const readArgs = collectMinimalUnixReadAllows(modulePath, childEnv, false);
     const tmp = os.tmpdir();
     const writeArgs = [`--allow-fs-write=${tmp}`];
