@@ -200,13 +200,14 @@ pub fn parse_container_runtime_command(value: &Value) -> Result<Vec<String>, Str
 
 fn re_asset_name() -> Result<&'static Regex, String> {
     static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9.-]{0,63}$").map_err(|e| e.to_string()))
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9_][a-z0-9._-]{0,63}$").map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| e.clone())
 }
 
 /// Validates a single-segment output or reporter asset filename inside the container
-/// (lowercase ASCII alphanumerics, dots, and hyphens only; rejects slashes and traversal).
+/// (lowercase ASCII alphanumerics, underscores, dots, and hyphens only; rejects slashes and
+/// traversal).
 pub fn validate_container_output_file_name(name: &str) -> Result<(), String> {
     if name == "." || name == ".." || !re_asset_name()?.is_match(name) {
         return Err("CONTAINER_ASSET_NAME_INVALID".to_string());

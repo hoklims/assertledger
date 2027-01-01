@@ -22,6 +22,8 @@ pub mod jest_verify;
 pub(crate) mod js_guard;
 pub mod node_test_runtime;
 pub mod process;
+pub(crate) mod pytest_guard;
+pub mod pytest_verify;
 pub mod qualification;
 pub mod runtime_doctor;
 pub mod verify;

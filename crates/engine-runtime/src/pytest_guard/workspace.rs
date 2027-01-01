@@ -1,0 +1,178 @@
+//! Workspace-wide Python anti-tampering scanner.
+//!
+//! Scans declared candidate `.py` sources and all workspace `.py` files (including every
+//! `conftest.py` at any depth), rejecting shadow modules (`pytest.py`, `builtins.py`,
+//! `sitecustomize.py`, `usercustomize.py`, `_assertledger_pytest_plugin.py`, `.pth` files),
+//! symlinks, scan budget overflow, and assertion/lifecycle tampering.
+
+use super::policy::source_shadows_python_assertion_api;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const WORKSPACE_PY_SCAN_FILE_LIMIT: usize = 4096;
+
+const SKIPPED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "target",
+    ".assertledger",
+];
+
+const FORBIDDEN_SHADOW_FILES: &[&str] = &[
+    "pytest.py",
+    "builtins.py",
+    "_pytest.py",
+    "_assertledger_pytest_plugin.py",
+    "sitecustomize.py",
+    "usercustomize.py",
+];
+
+const FORBIDDEN_SHADOW_PACKAGES: &[&str] = &[
+    "pytest",
+    "builtins",
+    "_pytest",
+    "_assertledger_pytest_plugin",
+];
+
+fn normalize_rel_key(raw: &str) -> String {
+    let cleaned = raw.replace('\\', "/");
+    let trimmed = cleaned.trim_start_matches("./");
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_forbidden_shadow_entry(name_lower: &str, path: &Path, is_dir: bool) -> bool {
+    if is_dir {
+        return FORBIDDEN_SHADOW_PACKAGES.contains(&name_lower)
+            && path.join("__init__.py").exists();
+    }
+    FORBIDDEN_SHADOW_FILES.contains(&name_lower) || name_lower.ends_with(".pth")
+}
+
+fn is_conftest_name(name_lower: &str) -> bool {
+    name_lower == "conftest.py"
+}
+
+fn normalize_candidate_set(
+    candidate_paths: &[String],
+    candidate_sources: &HashMap<String, String>,
+) -> HashSet<String> {
+    let mut keys = HashSet::with_capacity(candidate_paths.len() + candidate_sources.len());
+    for p in candidate_paths {
+        keys.insert(normalize_rel_key(p));
+    }
+    for p in candidate_sources.keys() {
+        keys.insert(normalize_rel_key(p));
+    }
+    keys
+}
+
+/// Scans candidate `.py` sources and all workspace `.py` files (including `conftest.py`)
+/// and returns `true` (fail closed) if any shadowing, tampering, or forbidden file exists.
+pub(crate) fn workspace_shadows_python_assertion_api(
+    workspace: &Path,
+    candidate_paths: &[String],
+    candidate_sources: &HashMap<String, String>,
+) -> bool {
+    let cand_keys = normalize_candidate_set(candidate_paths, candidate_sources);
+
+    for (rel, content) in candidate_sources {
+        let lower_name = rel
+            .replace('\\', "/")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if FORBIDDEN_SHADOW_FILES.contains(&lower_name.as_str()) {
+            return true;
+        }
+        if source_shadows_python_assertion_api(content, is_conftest_name(&lower_name), true) {
+            return true;
+        }
+    }
+
+    if !workspace.is_dir() {
+        return false;
+    }
+
+    let mut audited_rels: HashSet<String> = candidate_sources
+        .keys()
+        .map(|k| normalize_rel_key(k))
+        .collect();
+    let mut stack: Vec<PathBuf> = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let name_lower = name_str.to_ascii_lowercase();
+            if SKIPPED_DIRS.contains(&name_lower.as_str()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return true;
+            };
+            if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta) {
+                if name_lower.ends_with(".py")
+                    || is_forbidden_shadow_entry(&name_lower, &path, false)
+                {
+                    return true;
+                }
+                continue;
+            }
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                if is_forbidden_shadow_entry(&name_lower, &path, true) {
+                    return true;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if is_forbidden_shadow_entry(&name_lower, &path, false) {
+                return true;
+            }
+            if !name_lower.ends_with(".py") {
+                continue;
+            }
+            inspected += 1;
+            if inspected > WORKSPACE_PY_SCAN_FILE_LIMIT {
+                return true;
+            }
+            let rel_key = path
+                .strip_prefix(workspace)
+                .ok()
+                .map(|r| normalize_rel_key(&r.to_string_lossy()))
+                .unwrap_or_default();
+            if !rel_key.is_empty() && !audited_rels.insert(rel_key.clone()) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                return true;
+            };
+            let is_cand = !rel_key.is_empty() && cand_keys.contains(&rel_key);
+            if source_shadows_python_assertion_api(&content, is_conftest_name(&name_lower), is_cand)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

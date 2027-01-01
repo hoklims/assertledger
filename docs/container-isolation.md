@@ -14,10 +14,12 @@ In v4 the `bun-test-designated` adapter runs in this backend, and in v6 all four
 (`node-test`, `bun-test`, `vitest`, and `cargo-test`) run directly inside the hardened container
 backend (both `assertledger verify` and `assertledger check`):
 
-- **`node-test` / `bun-test` / `vitest` / `jest`**: AssertLedger uploads its reporter/preload assets
-  read-only (`0444`, root-owned) under `/assertledger/reporter/` and reads bounded output files back
-  from `/assertledger/out/`. Host `node_modules` is never mounted into the container; provide
+- **`node-test` / `bun-test` / `vitest` / `jest` / `pytest`**: AssertLedger uploads its reporter/preload/plugin
+  assets read-only (`0444`, root-owned) under `/assertledger/reporter/` and reads bounded output files
+  back from `/assertledger/out/`. Host `node_modules` is never mounted into the container; provide
   Linux dependencies inside the pinned image (for example via `NODE_PATH`) or in the Linux snapshot.
+  For `jest` and `pytest`, `/assertledger/repository` is additionally staged read-only (`0555`/`0444`,
+  root-owned) so candidate code cannot mutate workspace files during execution.
 - **`cargo-test`**: Every `rustc`, `cargo metadata`, `cargo tree`, and `cargo test` invocation runs
   inside the container with `CARGO_NET_OFFLINE=true` and
   `CARGO_TARGET_DIR=/assertledger/out/cargo-target` (zero host `cargo` execution). Projects with
@@ -52,6 +54,16 @@ so Docker records an immutable `@sha256:DIGEST` repository digest):
   RUN npm install -g jest@29.7.0
   ENV NODE_PATH=/usr/local/lib/node_modules
   ```
+- **Python (`pytest`)**:
+  ```dockerfile
+  FROM python:3.13-slim@sha256:<DIGEST>
+  RUN pip install --no-cache-dir pytest==8.3.5
+  ```
+  AssertLedger stages `/assertledger/repository` read-only (`0555`/`0444`, root-owned), uploads its
+  controlled plugin read-only (`0444`, root-owned) under
+  `/assertledger/reporter/_assertledger_pytest_plugin.py`, prepends `/assertledger/reporter` to
+  `PYTHONPATH`, sets `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPYCACHEPREFIX=/tmp/pycache`, disables
+  `cacheprovider`, and reads `/assertledger/out/pytest-meta.json` back over a bounded archive.
 
 ## Check container readiness first
 
