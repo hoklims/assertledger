@@ -3557,6 +3557,11 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
         "/** @jest-environment-options {\"url\":\"https://example.com\"} */\ntest('env2', () => { expect(1).toBe(1); });\n",
         "test('ipc1', () => { process.send([0, {}]); });\n",
         "test('ipc2', () => { void process.channel; });\n",
+        "test('dbg1', () => { process._debugProcess(1); });\n",
+        "test('dbg2', () => { process._debugEnd(); });\n",
+        "test('dbg3', () => { process._kill(1, 'SIGUSR1'); });\n",
+        "test('dbg4', () => { process.kill(1, 'SIGUSR1'); });\n",
+        "test('dbg5', () => { process.setSourceMapsEnabled(true); });\n",
     ] {
         assert!(
             jest_cand(cand_control_tamper),

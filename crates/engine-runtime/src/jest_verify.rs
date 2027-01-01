@@ -578,11 +578,16 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
     cleaned.some((a) => a.includes("assertledger-jest-freeze.cjs")) ||
     String((childEnv && childEnv.NODE_OPTIONS) || "").includes("assertledger-jest-freeze.cjs");
   const reqArgs = hasFreezeReq ? [] : ["--require", __filename];
+  const hasSigusr1Flag = Boolean(
+    process.allowedNodeEnvironmentFlags &&
+      process.allowedNodeEnvironmentFlags.has("--disable-sigusr1")
+  );
+  const sigusr1Args = hasSigusr1Flag ? ["--disable-sigusr1"] : [];
   const permFlag = detectPermissionFlag();
   if (requireSandboxedWorker) {
-    if (!permFlag || process.platform === "win32") {
+    if (!permFlag || !hasSigusr1Flag || process.platform === "win32") {
       throw new Error(
-        "assertledger: Node --permission sandbox is required for isolated Jest workers"
+        "assertledger: Node --permission and --disable-sigusr1 are required for isolated Jest workers"
       );
     }
     const readArgs = [];
@@ -607,6 +612,7 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
       ...readArgs,
       "--allow-fs-write=/tmp",
       "--no-enable-source-maps",
+      "--disable-sigusr1",
       ...reqArgs,
       ...cleaned,
     ];
@@ -631,11 +637,12 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
       ...readArgs,
       ...writeArgs,
       "--no-enable-source-maps",
+      ...sigusr1Args,
       ...reqArgs,
       ...cleaned,
     ];
   }
-  return ["--no-enable-source-maps", ...reqArgs, ...cleaned];
+  return ["--no-enable-source-maps", ...sigusr1Args, ...reqArgs, ...cleaned];
 }
 
 if (isWorkerMode) {
@@ -708,6 +715,36 @@ if (isWorkerMode) {
         configurable: false,
       });
     } catch {}
+  }
+  // Neutralize private Node debug/signal/source-map/env-loader helpers inside PID 2 so
+  // candidate code cannot signal PID 1 (e.g. `process._debugProcess(1)` / `process.kill`).
+  for (const blockedProp of [
+    "_debugProcess",
+    "_debugEnd",
+    "_debugPause",
+    "_kill",
+    "kill",
+    "setSourceMapsEnabled",
+    "loadEnvFile",
+    "dlopen",
+  ]) {
+    if (blockedProp in process) {
+      const clonePropOverrides = new WeakMap();
+      try {
+        Object.defineProperty(process, blockedProp, {
+          get() {
+            return this === process ? undefined : clonePropOverrides.get(this);
+          },
+          set(v) {
+            if (this !== process) {
+              clonePropOverrides.set(this, v);
+            }
+          },
+          enumerable: false,
+          configurable: false,
+        });
+      } catch {}
+    }
   }
 } else {
   // PID 1 (Jest coordinator): sandbox every forked worker process and bind a per-worker HMAC key.
@@ -2015,13 +2052,21 @@ fn resolve_jest_entry_script(
     None
 }
 
-fn format_node_options_require(existing: Option<&str>, preload_path: &str) -> String {
+fn format_node_options_require(
+    existing: Option<&str>,
+    preload_path: &str,
+    disable_sigusr1: bool,
+) -> String {
     let req_flag = if preload_path.contains(' ') {
         format!("--require=\"{preload_path}\"")
     } else {
         format!("--require={preload_path}")
     };
-    let flags = format!("--no-enable-source-maps {req_flag}");
+    let flags = if disable_sigusr1 {
+        format!("--no-enable-source-maps --disable-sigusr1 {req_flag}")
+    } else {
+        format!("--no-enable-source-maps {req_flag}")
+    };
     match existing.map(str::trim) {
         Some(prev) if !prev.is_empty() => format!("{prev} {flags}"),
         _ => flags,
@@ -2108,6 +2153,7 @@ async fn run_jest_in_container(
     let node_opts = format_node_options_require(
         declared_env.get("NODE_OPTIONS").copied(),
         &preload_in_container,
+        true,
     );
     env.insert("NODE_OPTIONS".to_string(), node_opts);
     env.insert("CI".to_string(), "true".to_string());
@@ -2228,8 +2274,11 @@ async fn run_jest_locally(
     );
     if resolved_exec != "node" {
         let preload_str = preload_path.to_string_lossy();
-        let next_opts =
-            format_node_options_require(env.get("NODE_OPTIONS").map(String::as_str), &preload_str);
+        let next_opts = format_node_options_require(
+            env.get("NODE_OPTIONS").map(String::as_str),
+            &preload_str,
+            false,
+        );
         env.insert("NODE_OPTIONS".to_string(), next_opts);
     }
     env.insert("CI".to_string(), "true".to_string());
@@ -4378,14 +4427,16 @@ process.exit(anyFail ? 1 : 0);
         assert_eq!(
             format_node_options_require(
                 None,
-                "/assertledger/reporter/assertledger-jest-freeze.cjs"
+                "/assertledger/reporter/assertledger-jest-freeze.cjs",
+                true,
             ),
-            "--no-enable-source-maps --require=/assertledger/reporter/assertledger-jest-freeze.cjs"
+            "--no-enable-source-maps --disable-sigusr1 --require=/assertledger/reporter/assertledger-jest-freeze.cjs"
         );
         assert_eq!(
             format_node_options_require(
                 Some("--experimental-vm-modules"),
-                "/tmp/dir with spaces/freeze.cjs"
+                "/tmp/dir with spaces/freeze.cjs",
+                false,
             ),
             "--experimental-vm-modules --no-enable-source-maps --require=\"/tmp/dir with spaces/freeze.cjs\""
         );
@@ -5253,6 +5304,16 @@ if (process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined) process.exit(10);
 if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) process.exit(11);
 if (process.env.ASSERTLEDGER_JEST_WORKER_TOKEN !== undefined) process.exit(12);
 if (process.channel && process.channel.fd !== undefined) process.exit(13);
+if (process._debugProcess !== undefined) process.exit(17);
+if (process._debugEnd !== undefined) process.exit(18);
+if (process._kill !== undefined || process.kill !== undefined) process.exit(19);
+if (
+  process.allowedNodeEnvironmentFlags &&
+  process.allowedNodeEnvironmentFlags.has("--disable-sigusr1") &&
+  !process.execArgv.includes("--disable-sigusr1")
+) {
+  process.exit(23);
+}
 
 // Mirror `jest-util`'s `createProcessObject()` copying `process` descriptors and assigning `.send = () => true`
 const fakeProc = Object.defineProperties({}, Object.getOwnPropertyDescriptors(process));

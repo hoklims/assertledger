@@ -81,32 +81,36 @@ impl<'a> PolicyCtx<'a> {
         }
         if self.is_candidate
             && self.expr_is_process_object(&m.object, 0)
-            && matches!(
-                prop,
-                "on" | "once"
-                    | "off"
-                    | "addListener"
-                    | "prependListener"
-                    | "prependOnceListener"
-                    | "removeListener"
-                    | "removeAllListeners"
-                    | "setMaxListeners"
-                    | "emit"
-                    | "listeners"
-                    | "rawListeners"
-                    | "setUncaughtExceptionCaptureCallback"
-                    | "valueOf"
-                    | "send"
-                    | "disconnect"
-                    | "channel"
-                    | "_channel"
-                    | "kill"
-                    | "abort"
-                    | "chdir"
-                    | "umask"
-                    | "dlopen"
-                    | "reallyExit"
-            )
+            && (prop.starts_with('_')
+                || matches!(
+                    prop,
+                    "on" | "once"
+                        | "off"
+                        | "addListener"
+                        | "prependListener"
+                        | "prependOnceListener"
+                        | "removeListener"
+                        | "removeAllListeners"
+                        | "setMaxListeners"
+                        | "emit"
+                        | "listeners"
+                        | "rawListeners"
+                        | "setUncaughtExceptionCaptureCallback"
+                        | "valueOf"
+                        | "send"
+                        | "disconnect"
+                        | "channel"
+                        | "kill"
+                        | "abort"
+                        | "chdir"
+                        | "umask"
+                        | "dlopen"
+                        | "reallyExit"
+                        | "debugPort"
+                        | "setSourceMapsEnabled"
+                        | "loadEnvFile"
+                        | "report"
+                ))
         {
             return true;
         }
