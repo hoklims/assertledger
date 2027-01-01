@@ -347,6 +347,12 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "direct pluggy import in candidate",
         ),
         (
+            "pytest_plugins = ['evil_tmp_plugin']\ndef test_ok():\n    assert 1 == 2\n",
+            false,
+            true,
+            "pytest_plugins auto-loading in candidate test file",
+        ),
+        (
             "def pytest_runtest_protocol(item, nextitem):\n    pass\n",
             true,
             false,

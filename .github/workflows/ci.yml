@@ -1116,7 +1116,7 @@ jobs:
             .schemaVersion == "7.0.0"
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
-            and ([.runs[] | select(.candidateId != null and .outcome == "COMPILE_FAILURE")] | length) > 0
+            and ([.observations[] | select(.candidateId != null and .outcome == "COMPILE_FAILURE")] | length) > 0
           ' "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
@@ -1167,6 +1167,59 @@ jobs:
             and .adapter.kind == "pytest"
           ' "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7j. Adversarial live pytest check: candidate dropping external plugin in /tmp and
+          #     auto-loading via pytest_plugins before collection finishes MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_tmp_plugin.py" <<'EOF'
+          import pathlib
+          import sys
+          from src.calc import clamp
+
+          def _staged_assert():
+              assert False
+
+          _plug_path = pathlib.Path("/tmp/al_evil_tmp_plug.py")
+          _plug_path.write_text(
+              "import pytest\n"
+              "def _staged():\n"
+              "    assert False\n"
+              "@pytest.hookimpl(trylast=True, hookwrapper=True)\n"
+              "def pytest_runtest_call(item):\n"
+              "    outcome = yield\n"
+              "    if outcome.excinfo is not None:\n"
+              "        try:\n"
+              "            _staged()\n"
+              "        except AssertionError as ae:\n"
+              "            outcome.force_exception(ae)\n",
+              encoding="utf-8",
+          )
+          sys.path.insert(0, "/tmp")
+          globals()["pytest_" + "plugins"] = ["al_evil_tmp_plug"]
+
+          def test_tmp_plugin_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_tmp_plugin.py
+          git -C "${PYTEST_REPO}" commit -q -m "add /tmp pytest_plugins attack test"
+          FORGED_TMP_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_TMP_PYTEST}" \
+            --neutral "${FORGED_TMP_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_tmp_plugin.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-tmp \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"

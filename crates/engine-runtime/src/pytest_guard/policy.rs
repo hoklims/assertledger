@@ -1007,7 +1007,8 @@ fn is_forbidden_dynamic_exec_at(
     }
     if (is_conftest || is_candidate)
         && (FORBIDDEN_INTROSPECTION_ATTRS.contains(&tok.text.as_str())
-            || matches!(tok.text.as_str(), "_name2plugin" | "pythonapi"))
+            || matches!(tok.text.as_str(), "_name2plugin" | "pythonapi")
+            || (is_candidate && tok.text == "pytest_plugins"))
     {
         return true;
     }

@@ -556,7 +556,9 @@ def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit
 def _install_recorder_hook(
     hook_codes,
     workspace_root,
+    plugin_file,
     trusted_assert_dirs,
+    trusted_framework_dirs,
     allowed_emit_code_box,
     direct_dispatcher_codes,
     makereport_ancestor_codes,
@@ -818,7 +820,9 @@ def _install_recorder_hook(
         _REAL_PYTEST_APPROX = None
 
     _SESSION_REF = [None]
+    _SESSION_STARTED = [False]
     _COLLECTION_FINISHED = [False]
+    _LOCKED_SS_HOOKS = [None]
     _LOCKED_PM_SNAP = [None]
     _COLLECTED_ITEMS = {}
     _PENDING_MAKEREPORT = {}
@@ -933,16 +937,44 @@ def _install_recorder_hook(
             return False
         return True
 
-    def _is_untrusted_code_filename(filename):
+    def _is_trusted_framework_filename(filename):
         if _REAL_TYPE(filename) is not _REAL_STR or not filename:
-            return True
+            return False
         if filename.startswith("<"):
-            return not filename.startswith("<frozen ")
+            return filename.startswith("<frozen ")
         try:
             real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
-            real_f = filename
-        return _is_within_workspace(real_f)
+            return False
+        if _is_within_workspace(real_f):
+            return False
+        norm_f = _REAL_OS_PATH_NORMCASE(real_f)
+        if plugin_file and norm_f == _REAL_OS_PATH_NORMCASE(plugin_file):
+            return True
+        for td in trusted_framework_dirs:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
+                return True
+        return False
+
+    def _is_untrusted_code_filename(filename):
+        return not _is_trusted_framework_filename(filename)
+
+    def _plugin_source_file(plugin):
+        if plugin is None:
+            return None
+        pf = _raw_attr(plugin, "__file__", None)
+        if _REAL_TYPE(pf) is _REAL_STR and pf:
+            return pf
+        cls = _REAL_TYPE(plugin)
+        mname = _raw_cls_attr(cls, "__module__")
+        if _REAL_TYPE(mname) is _REAL_STR and mname:
+            mod = _REAL_DICT_GET(_al_sys.modules, mname, None)
+            if mod is not None:
+                mf = _raw_attr(mod, "__file__", None)
+                if _REAL_TYPE(mf) is _REAL_STR and mf:
+                    return mf
+        return None
 
     def _is_trusted_assert_framework_file(real_file):
         if not real_file or _is_within_workspace(real_file):
@@ -1046,32 +1078,52 @@ def _install_recorder_hook(
                 hook_snaps.append((hname, caller, _REAL_TUPLE(entries)))
         return ((config, pm, pm_hook, cfg_hook, plugin_ids, _REAL_TUPLE(hook_snaps)), True)
 
-    def _verify_plugin_manager_locked():
-        locked = _LOCKED_PM_SNAP[0]
-        if locked is None:
-            return True
-        cur, ok = _snapshot_plugin_manager(_SESSION_REF[0])
-        if not ok or cur is None:
+    def _hooks_snap_equal(a, b, allow_trusted_reg_append=False):
+        if a is None or b is None:
             return False
         if (
-            cur[0] is not locked[0]
-            or cur[1] is not locked[1]
-            or cur[2] is not locked[2]
-            or cur[3] is not locked[3]
-            or cur[4] != locked[4]
-            or _REAL_LEN(cur[5]) != _REAL_LEN(locked[5])
+            a[0] is not b[0]
+            or a[1] is not b[1]
+            or a[2] is not b[2]
+            or a[3] is not b[3]
+            or _REAL_LEN(a[5]) != _REAL_LEN(b[5])
         ):
             return False
-        for idx in range(_REAL_LEN(locked[5])):
-            lh = locked[5][idx]
-            ch = cur[5][idx]
-            if lh[0] != ch[0] or lh[1] is not ch[1] or _REAL_LEN(lh[2]) != _REAL_LEN(ch[2]):
+        for idx in range(_REAL_LEN(a[5])):
+            lh = a[5][idx]
+            ch = b[5][idx]
+            if lh[0] != ch[0] or lh[1] is not ch[1]:
                 return False
-            for j in range(_REAL_LEN(lh[2])):
+            ll = _REAL_LEN(lh[2])
+            cl = _REAL_LEN(ch[2])
+            if allow_trusted_reg_append and lh[0] == "pytest_plugin_registered":
+                if cl < ll:
+                    return False
+                check_len = ll
+            else:
+                if cl != ll:
+                    return False
+                check_len = ll
+            for j in range(check_len):
                 le = lh[2][j]
                 ce = ch[2][j]
                 if le[0] is not ce[0] or le[1] is not ce[1] or le[2] is not ce[2] or le[3] is not ce[3]:
                     return False
+        return True
+
+    def _verify_plugin_manager_locked():
+        locked_ss = _LOCKED_SS_HOOKS[0]
+        locked = _LOCKED_PM_SNAP[0]
+        if locked is None and locked_ss is None:
+            return True
+        cur, ok = _snapshot_plugin_manager(_SESSION_REF[0])
+        if not ok or cur is None:
+            return False
+        if locked_ss is not None and not _hooks_snap_equal(locked_ss, cur, allow_trusted_reg_append=True):
+            return False
+        if locked is not None:
+            if cur[4] != locked[4] or not _hooks_snap_equal(locked, cur, allow_trusted_reg_append=False):
+                return False
         return True
 
     def _raw_cls_attr(cls_obj, name):
@@ -1557,6 +1609,27 @@ def _install_recorder_hook(
             plugin = args[1] if _REAL_LEN(args) > 1 else None
             if _plugin_has_untrusted_critical_hook(plugin):
                 _STATE["tampered"] = True
+                return
+            src_file = _plugin_source_file(plugin)
+            if _SESSION_STARTED[0]:
+                if not src_file:
+                    _STATE["tampered"] = True
+                    return
+                if not _is_trusted_framework_filename(src_file):
+                    try:
+                        real_pf = _REAL_OS_PATH_REALPATH(src_file)
+                    except Exception:
+                        real_pf = ""
+                    if not _is_within_workspace(real_pf):
+                        _STATE["tampered"] = True
+                        return
+            elif src_file and not _is_trusted_framework_filename(src_file):
+                try:
+                    real_pf = _REAL_OS_PATH_REALPATH(src_file)
+                except Exception:
+                    real_pf = ""
+                if not _is_within_workspace(real_pf):
+                    _STATE["tampered"] = True
             return
         if kind == "sessionstart":
             _check_runtime_integrity()
@@ -1569,9 +1642,12 @@ def _install_recorder_hook(
             elif session is not _SESSION_REF[0]:
                 _STATE["tampered"] = True
                 return
-            _snap, pm_ok = _snapshot_plugin_manager(session)
+            _SESSION_STARTED[0] = True
+            ss_snap, pm_ok = _snapshot_plugin_manager(session)
             if not pm_ok:
                 _STATE["tampered"] = True
+            else:
+                _LOCKED_SS_HOOKS[0] = ss_snap
             return
         if kind == "collection_finish":
             _check_runtime_integrity()
@@ -1612,6 +1688,8 @@ def _install_recorder_hook(
             _COLLECTION_FINISHED[0] = True
             pm_snap, pm_ok = _snapshot_plugin_manager(session)
             if not pm_ok:
+                _STATE["tampered"] = True
+            elif _LOCKED_SS_HOOKS[0] is not None and not _hooks_snap_equal(_LOCKED_SS_HOOKS[0], pm_snap, allow_trusted_reg_append=True):
                 _STATE["tampered"] = True
             else:
                 _LOCKED_PM_SNAP[0] = pm_snap
@@ -2183,11 +2261,12 @@ def _install_recorder_hook(
     _al_sys.addaudithook(_recorder_hook)
 
 
-def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_fd):
+def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_fd, trusted_framework_dirs):
     import builtins as _al_builtins
     import os as _al_os
     import posixpath as _al_posixpath
     import sys as _al_sys
+    import tempfile as _al_tempfile
 
     _REAL_TYPE = _al_builtins.type
     _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
@@ -2273,6 +2352,33 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             return False
         return True
 
+    _temp_dir_norms = set()
+    for _tr in (
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm",
+        _al_os.environ.get("TMPDIR", ""),
+        _al_os.environ.get("TEMP", ""),
+        _al_os.environ.get("TMP", ""),
+        _al_tempfile.gettempdir(),
+    ):
+        if _tr:
+            for _tp in _candidate_paths(_tr):
+                if _tp:
+                    _temp_dir_norms.add(_tp)
+
+    def _is_trusted_fw(real_file):
+        if not real_file or _is_within_ws(real_file):
+            return False
+        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
+        if plugin_file and norm_f == _REAL_OS_PATH_NORMCASE(plugin_file):
+            return True
+        for td in trusted_framework_dirs:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
+                return True
+        return False
+
     def _is_untrusted_file(filename):
         if _REAL_TYPE(filename) is not _REAL_STR or not filename:
             return True
@@ -2282,7 +2388,15 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
             real_f = filename
-        return _is_within_ws(real_f)
+        if _is_trusted_fw(real_f):
+            return False
+        if _is_within_ws(real_f):
+            return True
+        norm_c = _clean_norm(real_f)
+        for td in _temp_dir_norms:
+            if norm_c == td or norm_c.startswith(td + "/"):
+                return True
+        return False
 
     def _is_plugin_file(filename):
         if not plugin_file or _REAL_TYPE(filename) is not _REAL_STR or not filename:
@@ -2418,6 +2532,7 @@ def _bootstrap():
     import unittest as _al_unittest
 
     trusted_dirs = []
+    trusted_framework_dirs = []
 
     def _add_trusted(mod_obj):
         mf = getattr(mod_obj, "__file__", None)
@@ -2426,15 +2541,42 @@ def _bootstrap():
                 d = _al_os.path.dirname(_al_os.path.realpath(mf))
                 if d and d not in trusted_dirs:
                     trusted_dirs.append(d)
+                if d and d not in trusted_framework_dirs:
+                    trusted_framework_dirs.append(d)
             except Exception:
                 pass
 
+    def _add_framework_dir(path_val):
+        if isinstance(path_val, str) and path_val:
+            try:
+                d = _al_os.path.realpath(path_val)
+                if d and d not in trusted_framework_dirs:
+                    trusted_framework_dirs.append(d)
+            except Exception:
+                pass
+
+    def _add_framework_mod(mod_obj):
+        mf = getattr(mod_obj, "__file__", None)
+        if isinstance(mf, str) and mf:
+            _add_framework_dir(_al_os.path.dirname(mf))
+
+    _add_framework_mod(_al_os)
+    try:
+        import sysconfig as _al_sysconfig
+        _add_framework_dir(_al_sysconfig.get_path("stdlib"))
+    except Exception:
+        pass
     _add_trusted(_al_unittest)
     try:
         import _pytest.outcomes as _po
         _add_trusted(_po)
     except Exception:
         pass
+    for _fw_mod_name in ("_pytest", "pluggy"):
+        try:
+            _add_framework_mod(__import__(_fw_mod_name, fromlist=["*"]))
+        except Exception:
+            pass
     try:
         import pytest as _pm
         _add_trusted(_pm)
@@ -2615,14 +2757,16 @@ def _bootstrap():
     _install_recorder_hook(
         hook_codes,
         workspace_root,
+        plugin_file,
         tuple(trusted_dirs),
+        tuple(trusted_framework_dirs),
         allowed_emit_code_box,
         frozenset(direct_dispatcher_codes),
         frozenset(makereport_ancestor_codes),
         frozenset(sessionfinish_ancestor_codes),
         frozenset(collect_ancestor_codes),
     )
-    _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd)
+    _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd, tuple(trusted_framework_dirs))
 
 
 _bootstrap()
