@@ -854,6 +854,8 @@ async fn run_bun_test_process(
             maximum_output_bytes: max_output_bytes,
             result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
             result_files: vec![BUN_JUNIT_NAME.to_string(), BUN_EVENTS_NAME.to_string()],
+            readonly_workspace: false,
+            out_assets: Vec::new(),
         };
         let mut exec_res =
             run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;

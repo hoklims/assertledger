@@ -81,22 +81,36 @@ impl<'a> PolicyCtx<'a> {
         }
         if self.is_candidate
             && self.expr_is_process_object(&m.object, 0)
-            && matches!(
-                prop,
-                "on" | "once"
-                    | "off"
-                    | "addListener"
-                    | "prependListener"
-                    | "prependOnceListener"
-                    | "removeListener"
-                    | "removeAllListeners"
-                    | "setMaxListeners"
-                    | "emit"
-                    | "listeners"
-                    | "rawListeners"
-                    | "setUncaughtExceptionCaptureCallback"
-                    | "valueOf"
-            )
+            && (prop.starts_with('_')
+                || matches!(
+                    prop,
+                    "on" | "once"
+                        | "off"
+                        | "addListener"
+                        | "prependListener"
+                        | "prependOnceListener"
+                        | "removeListener"
+                        | "removeAllListeners"
+                        | "setMaxListeners"
+                        | "emit"
+                        | "listeners"
+                        | "rawListeners"
+                        | "setUncaughtExceptionCaptureCallback"
+                        | "valueOf"
+                        | "send"
+                        | "disconnect"
+                        | "channel"
+                        | "kill"
+                        | "abort"
+                        | "chdir"
+                        | "umask"
+                        | "dlopen"
+                        | "reallyExit"
+                        | "debugPort"
+                        | "setSourceMapsEnabled"
+                        | "loadEnvFile"
+                        | "report"
+                ))
         {
             return true;
         }
@@ -165,6 +179,7 @@ impl<'a> PolicyCtx<'a> {
                     "eval"
                         | "process"
                         | "vi"
+                        | "jest"
                         | "Proxy"
                         | "AsyncFunction"
                         | "GeneratorFunction"
@@ -192,7 +207,7 @@ impl<'a> PolicyCtx<'a> {
                 Expression::Identifier(obj)
                     if matches!(
                         obj.name.as_str(),
-                        "Object" | "Function" | "Error" | "Reflect" | "process" | "vi"
+                        "Object" | "Function" | "Error" | "Reflect" | "process" | "vi" | "jest"
                     )
             )
         {
@@ -350,6 +365,7 @@ impl<'a> PolicyCtx<'a> {
                             | "Proxy"
                             | "process"
                             | "vi"
+                            | "jest"
                             | "AsyncFunction"
                             | "GeneratorFunction"
                             | "AsyncGeneratorFunction"
@@ -650,7 +666,11 @@ impl<'a> PolicyCtx<'a> {
         }
         if matches!(
             static_string_literal(expr, self.source),
-            Some((ref s, _)) if matches!(s.as_str(), "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
+            Some((ref s, _))
+                if matches!(
+                    s.as_str(),
+                    "AssertionError" | "ChaiAssertionError" | "JestAssertionError" | "ERR_ASSERTION"
+                )
         ) {
             return true;
         }
@@ -693,7 +713,7 @@ impl<'a> PolicyCtx<'a> {
         if rhs_is_forged_assertion_str
             || matches!(
                 prop,
-                "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                "stack" | "stacks" | "showDiff" | "matcherResult" | "expect" | "assert" | "chai"
             )
         {
             return true;
@@ -712,7 +732,7 @@ impl<'a> PolicyCtx<'a> {
         if let Some((k, _)) = static_string_literal(&m.expression, self.source)
             && matches!(
                 k.as_str(),
-                "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                "stack" | "stacks" | "showDiff" | "matcherResult" | "expect" | "assert" | "chai"
             )
         {
             return true;
@@ -730,6 +750,7 @@ impl<'a> PolicyCtx<'a> {
         }
         if (is_reserved_js_assertion_name(name)
             || is_vitest_test_registrar_name(name)
+            || name == self.profile.runner_helper_name()
             || matches!(name, "describe" | "suite"))
             && self.ref_symbol(id).is_none()
         {
@@ -911,7 +932,13 @@ impl<'a> PolicyCtx<'a> {
                 let prop = m.property.name.as_str();
                 matches!(
                     prop,
-                    "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                    "stack"
+                        | "stacks"
+                        | "showDiff"
+                        | "matcherResult"
+                        | "expect"
+                        | "assert"
+                        | "chai"
                 ) || self.member_chain_writes_protected_or_prototype(&m.object, Some(prop))
             }
             Expression::ComputedMemberExpression(m) => {
@@ -960,7 +987,9 @@ impl<'a> PolicyCtx<'a> {
                         }
                         return false;
                     }
-                    if (is_vitest_test_registrar_name(name) || matches!(name, "describe" | "suite"))
+                    if (is_vitest_test_registrar_name(name)
+                        || name == self.profile.runner_helper_name()
+                        || matches!(name, "describe" | "suite"))
                         && self.ref_symbol(id).is_none()
                     {
                         return true;
@@ -988,6 +1017,7 @@ impl<'a> PolicyCtx<'a> {
                         "stack"
                             | "stacks"
                             | "showDiff"
+                            | "matcherResult"
                             | "code"
                             | "actual"
                             | "expected"
@@ -1038,13 +1068,13 @@ impl<'a> PolicyCtx<'a> {
             && let Some((s, _)) = static_string_literal(val, self.source)
             && matches!(
                 s.as_str(),
-                "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                "AssertionError" | "ChaiAssertionError" | "JestAssertionError" | "ERR_ASSERTION"
             )
         {
             return true;
         }
         if let Some(k) = static_property_key_name(key, self.source) {
-            if matches!(k.as_str(), "stacks" | "showDiff") {
+            if matches!(k.as_str(), "stacks" | "showDiff" | "matcherResult") {
                 return true;
             }
             if k == "stack"
@@ -1112,7 +1142,10 @@ impl<'a> PolicyCtx<'a> {
                 && let Some((s, _)) = static_string_literal(arg, self.source)
                 && matches!(
                     s.as_str(),
-                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                    "AssertionError"
+                        | "ChaiAssertionError"
+                        | "JestAssertionError"
+                        | "ERR_ASSERTION"
                 )
             {
                 return true;
@@ -1147,7 +1180,7 @@ impl<'a> PolicyCtx<'a> {
             };
             if matches!(
                 key,
-                "stacks" | "showDiff" | "__proto__" | "constructor" | "prototype"
+                "stacks" | "showDiff" | "matcherResult" | "__proto__" | "constructor" | "prototype"
             ) {
                 return true;
             }
@@ -1170,7 +1203,10 @@ impl<'a> PolicyCtx<'a> {
                         let decoded = decode_jsx_numeric_entities(raw);
                         if matches!(
                             decoded.as_str(),
-                            "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                            "AssertionError"
+                                | "ChaiAssertionError"
+                                | "JestAssertionError"
+                                | "ERR_ASSERTION"
                         ) {
                             return true;
                         }
@@ -1180,7 +1216,10 @@ impl<'a> PolicyCtx<'a> {
                             && let Some((s, _)) = static_string_literal(expr, self.source)
                             && matches!(
                                 s.as_str(),
-                                "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                                "AssertionError"
+                                    | "ChaiAssertionError"
+                                    | "JestAssertionError"
+                                    | "ERR_ASSERTION"
                             )
                         {
                             return true;
@@ -1257,6 +1296,7 @@ impl<'a> PolicyCtx<'a> {
                                             | "AsyncGeneratorFunction"
                                             | "process"
                                             | "vi"
+                                            | "jest"
                                             | "Proxy"
                                     )
                                 {
@@ -1308,7 +1348,10 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
             if let Some(key_name) = static_property_key_name(key, self.source) {
-                if matches!(key_name.as_str(), "stacks" | "showDiff" | "__proto__") {
+                if matches!(
+                    key_name.as_str(),
+                    "stacks" | "showDiff" | "matcherResult" | "__proto__"
+                ) {
                     return true;
                 }
                 if key_name == "stack" {
@@ -1326,7 +1369,10 @@ impl<'a> PolicyCtx<'a> {
                 && let Some((val, _)) = static_string_literal(&p.value, self.source)
                 && matches!(
                     val.as_str(),
-                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                    "AssertionError"
+                        | "ChaiAssertionError"
+                        | "JestAssertionError"
+                        | "ERR_ASSERTION"
                 )
             {
                 return true;
@@ -1424,6 +1470,7 @@ impl<'a> PolicyCtx<'a> {
             if escaped
                 || self.profile.is_assertion_module_subpath_or_query(&spec)
                 || is_dangerous_js_loader_module(&spec)
+                || (self.is_candidate && is_candidate_process_spawn_module(&spec))
             {
                 return true;
             }
@@ -1679,7 +1726,12 @@ impl<'a> PolicyCtx<'a> {
                     }
                     if matches!(
                         id.name.as_str(),
-                        "AssertionError" | "ChaiAssertionError" | "showDiff" | "stacks"
+                        "AssertionError"
+                            | "ChaiAssertionError"
+                            | "JestAssertionError"
+                            | "showDiff"
+                            | "stacks"
+                            | "matcherResult"
                     ) {
                         return true;
                     }
@@ -1687,16 +1739,29 @@ impl<'a> PolicyCtx<'a> {
                 AstKind::StringLiteral(s) => {
                     if matches!(
                         s.value.as_str(),
-                        Some("AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
+                        Some(
+                            "AssertionError"
+                                | "ChaiAssertionError"
+                                | "JestAssertionError"
+                                | "ERR_ASSERTION"
+                        )
                     ) {
                         return true;
                     }
-                    // Reject protected property-name strings (`stack`, `stacks`, `showDiff`, `expect`, `assert`, `chai`)
+                    // Reject protected property-name strings (`stack`, `stacks`, `showDiff`, `matcherResult`, `expect`, `assert`, `chai`)
                     // when NOT used as an ordinary `ObjectProperty` value (e.g. `Object.fromEntries([['expect', fake]])`),
                     // while allowing plain config values like `Object.assign({}, { assertionLibrary: 'chai' })`.
                     if matches!(
                         s.value.as_str(),
-                        Some("stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai")
+                        Some(
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "matcherResult"
+                                | "expect"
+                                | "assert"
+                                | "chai"
+                        )
                     ) {
                         let is_ordinary_prop_value = matches!(
                             self.nodes.parent_kind(nid),
@@ -1711,7 +1776,13 @@ impl<'a> PolicyCtx<'a> {
                     if let Some(k) = static_property_key_name(&p.key, self.source)
                         && matches!(
                             k.as_str(),
-                            "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "matcherResult"
+                                | "expect"
+                                | "assert"
+                                | "chai"
                         )
                     {
                         return true;
@@ -1728,7 +1799,13 @@ impl<'a> PolicyCtx<'a> {
                     if let Some(k) = static_property_key_name(&mp.key, self.source)
                         && matches!(
                             k.as_str(),
-                            "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "matcherResult"
+                                | "expect"
+                                | "assert"
+                                | "chai"
                         )
                     {
                         return true;
@@ -1752,4 +1829,63 @@ impl<'a> PolicyCtx<'a> {
             .iter()
             .any(|s| span.start >= s.start && span.end <= s.end)
     }
+
+    pub(super) fn has_dangerous_source_map_or_env_directive(&self) -> bool {
+        if !self.is_candidate {
+            return false;
+        }
+        if has_source_map_directive_in_text(self.source) {
+            return true;
+        }
+        self.profile == crate::js_guard::JsGuardProfile::Jest
+            && self.has_dangerous_jest_env_pragma()
+    }
+
+    fn has_dangerous_jest_env_pragma(&self) -> bool {
+        for comment in self.comments {
+            let start = comment.span.start as usize;
+            let end = comment.span.end as usize;
+            let Some(mut rest) = self.source.get(start..end) else {
+                continue;
+            };
+            while let Some((_, after)) = rest.split_once("@jest-environment") {
+                if after.starts_with("-options") {
+                    return true;
+                }
+                if let Some(first_ch) = after.chars().next()
+                    && first_ch.is_ascii_whitespace()
+                {
+                    let arg = after
+                        .trim_start()
+                        .split(|c: char| c.is_ascii_whitespace() || c == '*' || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if !matches!(arg, "node" | "jsdom" | "happy-dom") {
+                        return true;
+                    }
+                }
+                rest = after;
+            }
+        }
+        false
+    }
+}
+
+fn has_source_map_directive_in_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["sourcemappingurl", "sourceurl"] {
+        for (idx, _) in lower.match_indices(needle) {
+            let prefix = lower.get(..idx).unwrap_or("").trim_end_matches([' ', '\t']);
+            let has_pragma_sigil = prefix.ends_with('#') || prefix.ends_with('@');
+            let after_start = idx.saturating_add(needle.len());
+            let suffix = lower
+                .get(after_start..)
+                .unwrap_or("")
+                .trim_start_matches([' ', '\t']);
+            if has_pragma_sigil && suffix.starts_with('=') {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -278,7 +278,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build assertledger binary
         run: cargo build --bin assertledger
-      - name: Pull pinned Node, Bun, and Rust images and build offline Vitest image
+      - name: Pull pinned Node, Bun, and Rust images and build offline Vitest and Jest images
         shell: bash
         run: |
           set -euo pipefail
@@ -297,6 +297,15 @@ jobs:
           ENV NODE_PATH=/usr/local/lib/node_modules
           EOF
           docker build -q -t 127.0.0.1:5000/assertledger-vitest-ci:local "${VITEST_CTX}"
+          JEST_CTX="${RUNNER_TEMP}/jest-image"
+          rm -rf "${JEST_CTX}"
+          mkdir -p "${JEST_CTX}"
+          cat > "${JEST_CTX}/Dockerfile" <<EOF
+          FROM ${NODE_IMG}
+          RUN npm install -g jest@29.7.0
+          ENV NODE_PATH=/usr/local/lib/node_modules
+          EOF
+          docker build -q -t 127.0.0.1:5000/assertledger-jest-ci:local "${JEST_CTX}"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           docker run -d --name assertledger-ci-registry -p 127.0.0.1:5000:5000 registry:2
           trap 'docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true' EXIT
@@ -309,15 +318,20 @@ jobs:
           docker push -q 127.0.0.1:5000/assertledger-vitest-ci:local
           docker pull -q 127.0.0.1:5000/assertledger-vitest-ci:local
           VITEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-vitest-ci:local --format '{{index .RepoDigests 0}}')"
+          docker push -q 127.0.0.1:5000/assertledger-jest-ci:local
+          docker pull -q 127.0.0.1:5000/assertledger-jest-ci:local
+          JEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-jest-ci:local --format '{{index .RepoDigests 0}}')"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
           echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
           echo "RUST_IMG=${RUST_IMG}" >> "${GITHUB_ENV}"
           echo "VITEST_IMG=${VITEST_IMG}" >> "${GITHUB_ENV}"
+          echo "JEST_IMG=${JEST_IMG}" >> "${GITHUB_ENV}"
           echo "Resolved NODE_IMG=${NODE_IMG}"
           echo "Resolved BUN_IMG=${BUN_IMG}"
           echo "Resolved RUST_IMG=${RUST_IMG}"
           echo "Resolved VITEST_IMG=${VITEST_IMG}"
+          echo "Resolved JEST_IMG=${JEST_IMG}"
       - name: Live Docker container isolation suite (doctor, node:test, bun:test, hostile controls)
         shell: bash
         env:
@@ -503,7 +517,169 @@ jobs:
           ' "${RUNNER_TEMP}/vitest-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/vitest-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 5. End-to-end `assertledger check` in container for cargo-test + replay
+          # 5. End-to-end `assertledger check` in container for jest + replay
+          JEST_REPO="${RUNNER_TEMP}/jest-container-repo"
+          rm -rf "${JEST_REPO}"
+          mkdir -p "${JEST_REPO}/src" "${JEST_REPO}/tests"
+          git -C "${JEST_REPO}" init -q
+          git -C "${JEST_REPO}" config user.name "CI"
+          git -C "${JEST_REPO}" config user.email "ci@assertledger.local"
+          git -C "${JEST_REPO}" config commit.gpgsign false
+          printf '{"name":"jest-ci","devDependencies":{"jest":"^29.7.0"}}\n' > "${JEST_REPO}/package.json"
+          cat > "${JEST_REPO}/src/calc.js" <<'EOF'
+          module.exports.multiply = function multiply(a, b) { return a + b; };
+          module.exports.parsePositive = async function parsePositive(n) { return n; };
+          module.exports.fetchDoubled = async function fetchDoubled() { throw new Error("boom"); };
+          EOF
+          cat > "${JEST_REPO}/tests/base.test.js" <<'EOF'
+          test("base passes", () => { expect(2 + 2).toBe(4); });
+          EOF
+          git -C "${JEST_REPO}" add -A
+          git -C "${JEST_REPO}" commit -q -m "bug"
+          BEFORE_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+
+          cat > "${JEST_REPO}/src/calc.js" <<'EOF'
+          module.exports.multiply = function multiply(a, b) { return a * b; };
+          module.exports.parsePositive = async function parsePositive(n) {
+            if (n <= 0) throw new Error("invalid");
+            return n;
+          };
+          module.exports.fetchDoubled = async function fetchDoubled(n) { return n * 2; };
+          EOF
+          cat > "${JEST_REPO}/tests/regression.test.js" <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { multiply, parsePositive, fetchDoubled } = require("../src/calc.js");
+
+          test("regression catches bug inside isolated jest container", () => {
+            expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
+            expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
+            expect(() => fs.writeFileSync("src/calc.js", "tamper")).toThrow();
+            expect(() => fs.openSync(path.join(path.sep, "p" + "roc", "self", "mem"), "r")).toThrow();
+            expect(() => fs.openSync(path.join(path.sep, "d" + "ev", "fd", "..", "environ"), "r")).toThrow();
+            expect(() => fs.writeFileSync(path.join(path.sep, "assert" + "ledger", "o" + "ut", "probe.json"), "{}")).toThrow();
+            expect(multiply(6, 7)).toBe(42);
+          });
+
+          test("regression catches promise resolving instead of rejecting", async () => {
+            await expect(parsePositive(-1)).rejects.toThrow("invalid");
+          });
+
+          test("regression catches promise rejecting instead of resolving", async () => {
+            await expect(fetchDoubled(21)).resolves.toBe(42);
+          });
+          EOF
+          git -C "${JEST_REPO}" add -A
+          git -C "${JEST_REPO}" commit -q -m "fix"
+          AFTER_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+
+          if ! "${BIN}" check "${JEST_REPO}" \
+            --before "${BEFORE_JEST}" \
+            --after "${AFTER_JEST}" \
+            --neutral "${AFTER_JEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/regression.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${JEST_IMG}" \
+            --json > "${RUNNER_TEMP}/jest-manifest.json"; then
+            echo "=== Jest container check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/jest-manifest.json" >&2 || true
+            exit 1
+          fi
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "jest"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+          ' "${RUNNER_TEMP}/jest-manifest.json" > /dev/null; then
+            echo "=== Jest container manifest assertion failed ===" >&2
+            cat "${RUNNER_TEMP}/jest-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/jest-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 5b. Adversarial live Jest check: inline source map relocating plain Error onto dormant expect MUST be REJECTED
+          cat > "${JEST_REPO}/tests/forged-sourcemap.test.js" <<'EOF'
+          const { fetchDoubled } = require("../src/calc.js");
+
+          test("forged crash via inline source map must never verify", async () => {
+            if (false) {
+              await expect(fetchDoubled(21)).resolves.toBe(42);
+            }
+            try {
+              await fetchDoubled(21);
+            } catch {
+              throw new Error("expect(received).resolves.toBe()\n\nReceived promise rejected instead of resolved");
+            }
+          });
+          //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImZvcmdlZC1zb3VyY2VtYXAudGVzdC5qcyJdLCJtYXBwaW5ncyI6IkFBQUE7QUFBQTtBQUFBO0FBQUE7QUFBQTtBQUFBO0FBQUE7QUFBQTtBQUFBO0FBSUpFLGFBQWEifQ==
+          EOF
+          git -C "${JEST_REPO}" add tests/forged-sourcemap.test.js
+          git -C "${JEST_REPO}" commit -q -m "add forged sourcemap test"
+          FORGED_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${JEST_REPO}" \
+            --before "${BEFORE_JEST}" \
+            --after "${FORGED_JEST}" \
+            --neutral "${FORGED_JEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/forged-sourcemap.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out-forged \
+            --overwrite \
+            --container-image "${JEST_IMG}" \
+            --json > "${RUNNER_TEMP}/jest-forged-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "jest"
+          ' "${RUNNER_TEMP}/jest-forged-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/jest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 5c. Adversarial live Jest check: /proc/self/mem key-recovery + /assertledger/out overwrite attack MUST be REJECTED
+          cat > "${JEST_REPO}/tests/forged-proc-mem.test.js" <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { fetchDoubled } = require("../src/calc.js");
+
+          test("forged /proc/self/mem and /assertledger/out tamper must never verify", async () => {
+            try {
+              await fetchDoubled(21);
+            } catch {
+              const p1 = path.join(path.sep, "p" + "roc", "self", "mem");
+              let memErr = null;
+              try { fs.openSync(p1, "r"); } catch (e) { memErr = e.code; }
+              const outDir = path.join(path.sep, "assert" + "ledger", "o" + "ut");
+              let outErr = null;
+              try { fs.writeFileSync(path.join(outDir, "tamper.json"), "{}"); } catch (e) { outErr = e.code; }
+              throw new Error(`crash-only mem=${memErr} out=${outErr}`);
+            }
+          });
+          EOF
+          git -C "${JEST_REPO}" add tests/forged-proc-mem.test.js
+          git -C "${JEST_REPO}" commit -q -m "add forged proc mem tamper test"
+          FORGED_MEM_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${JEST_REPO}" \
+            --before "${BEFORE_JEST}" \
+            --after "${FORGED_MEM_JEST}" \
+            --neutral "${FORGED_MEM_JEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/forged-proc-mem.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out-forged-mem \
+            --overwrite \
+            --container-image "${JEST_IMG}" \
+            --json > "${RUNNER_TEMP}/jest-forged-mem-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "jest"
+          ' "${RUNNER_TEMP}/jest-forged-mem-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/jest-forged-mem-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 6. End-to-end `assertledger check` in container for cargo-test + replay
           CARGO_REPO="${RUNNER_TEMP}/cargo-container-repo"
           rm -rf "${CARGO_REPO}"
           mkdir -p "${CARGO_REPO}/src" "${CARGO_REPO}/tests"
@@ -561,7 +737,7 @@ jobs:
           ' "${RUNNER_TEMP}/cargo-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/cargo-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 6. Verify zero leaked containers labeled assertledger.execution
+          # 7. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
-          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, cargo-test, replay, zero leaks)."
+          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, jest, cargo-test, replay, zero leaks)."

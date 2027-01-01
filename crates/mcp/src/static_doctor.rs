@@ -219,7 +219,9 @@ fn init_terminal_result(
         .and_then(Value::as_str);
     let pm = detections.get("packageManager").and_then(Value::as_str);
     let fw = detections.get("framework").and_then(Value::as_str);
-    let schema_ver = if allow_v4_ecosystems
+    let schema_ver = if allow_v4_ecosystems && rec == Some("jest") {
+        "5.0.0"
+    } else if allow_v4_ecosystems
         && (matches!(rec, Some("cargo-test" | "vitest"))
             || pm == Some("cargo")
             || fw == Some("cargo:test"))
@@ -322,7 +324,29 @@ fn init_bun_test_source(file: &str) -> bool {
         || (stem.ends_with(".spec") && stem.len() > ".spec".len()))
 }
 
-fn init_evidence_kind(file: &str, allow_v4_ecosystems: bool) -> Option<&'static str> {
+fn is_v5_jsx_test_source(file: &str) -> bool {
+    let Some(stem_path) = file.strip_suffix(".jsx") else {
+        return false;
+    };
+    stem_path.ends_with(".test") || stem_path.ends_with(".spec")
+}
+
+fn init_jest_test_source(file: &str) -> bool {
+    if init_bun_test_source(file) {
+        return true;
+    }
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    stem == "test" && is_js_ts_ext(ext)
+}
+
+fn init_evidence_kind_for_tier(
+    file: &str,
+    allow_v4_ecosystems: bool,
+    allow_v5_test_sources: bool,
+) -> Option<&'static str> {
     if matches!(file, "package.json" | "pyproject.toml" | "requirements.txt")
         || (allow_v4_ecosystems && file == "Cargo.toml")
     {
@@ -346,7 +370,7 @@ fn init_evidence_kind(file: &str, allow_v4_ecosystems: bool) -> Option<&'static 
     if init_ci_provider(file).is_some() {
         return Some("CI_CONFIG");
     }
-    if is_js_ts_test_source(file) {
+    if is_js_ts_test_source(file) || (allow_v5_test_sources && is_v5_jsx_test_source(file)) {
         return Some("TEST_SOURCE");
     }
     None
@@ -837,7 +861,11 @@ fn scan_repository_inventory(
     let mut unreadable_evidence = BTreeSet::new();
 
     for file in &in_scope_files {
-        let ev_kind = init_evidence_kind(file, options.allow_v4_ecosystems);
+        let ev_kind = init_evidence_kind_for_tier(
+            file,
+            options.allow_v4_ecosystems,
+            options.allow_v4_ecosystems,
+        );
         if ev_kind.is_some() || file == "package.json" || file == "pyproject.toml" {
             let ok = read_evidence_entry(
                 root,
@@ -998,7 +1026,18 @@ fn collect_framework_facts(
     }
 
     for file in &scanned.in_scope_files {
-        if init_evidence_kind(file, allow_v4_ecosystems) != Some("TEST_SOURCE") {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        if base.starts_with("jest.config.") {
+            record_fw("jest", file);
+            continue;
+        }
+        if base.starts_with("vitest.config.") {
+            record_fw("vitest", file);
+            continue;
+        }
+        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
+            != Some("TEST_SOURCE")
+        {
             continue;
         }
         let lower = file.to_ascii_lowercase();
@@ -1481,6 +1520,26 @@ fn resolve_adapter_plan(
                 )
             }
         }
+        "jest" if options.allow_v4_ecosystems => {
+            let files: Vec<String> = scanned
+                .in_scope_files
+                .iter()
+                .filter(|f| init_jest_test_source(f))
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                (None, "unavailable")
+            } else {
+                (
+                    Some(json!({
+                        "kind": "jest",
+                        "executable": "jest",
+                        "baseTestFiles": files,
+                    })),
+                    "jest",
+                )
+            }
+        }
         "cargo:test" if options.allow_v4_ecosystems => {
             let base_tests = detect_cargo_base_tests(root, &scanned.in_scope_files);
             if base_tests.is_empty() {
@@ -1533,6 +1592,10 @@ struct InitArtifactInputs<'a> {
 
 fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitArtifacts, String> {
     let schema_ver = if inputs.allow_v4_ecosystems
+        && inputs.adapter_val.get("kind").and_then(Value::as_str) == Some("jest")
+    {
+        "5.0.0"
+    } else if inputs.allow_v4_ecosystems
         && (matches!(
             inputs.adapter_val.get("kind").and_then(Value::as_str),
             Some("cargo-test" | "vitest")
@@ -1558,11 +1621,15 @@ fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitA
     let config_content = init_json_bytes(&config_val)?;
     let config_digest = sha256_canonical(&config_val)?;
 
+    let allow_v5_test_sources = schema_ver == "5.0.0";
     let mut evidence_files: Vec<String> = inputs
         .scanned
         .in_scope_files
         .iter()
-        .filter(|f| init_evidence_kind(f, inputs.allow_v4_ecosystems).is_some())
+        .filter(|f| {
+            init_evidence_kind_for_tier(f, inputs.allow_v4_ecosystems, allow_v5_test_sources)
+                .is_some()
+        })
         .cloned()
         .collect();
     if let Some(ref aep) = inputs.adapter_evidence_path
@@ -1582,7 +1649,8 @@ fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitA
         let kind = if inputs.adapter_evidence_path.as_deref() == Some(file.as_str()) {
             "ADAPTER_CONFIG"
         } else {
-            init_evidence_kind(file, inputs.allow_v4_ecosystems).unwrap_or("ADAPTER_CONFIG")
+            init_evidence_kind_for_tier(file, inputs.allow_v4_ecosystems, allow_v5_test_sources)
+                .unwrap_or("ADAPTER_CONFIG")
         };
         evidence.push(json!({
             "path": file,
@@ -1822,7 +1890,7 @@ fn build_init_reason_codes(
     }
     if adapter_missing {
         let is_built_in = matches!(framework, "node:test" | "bun:test")
-            || (allow_v4_ecosystems && matches!(framework, "vitest" | "cargo:test"));
+            || (allow_v4_ecosystems && matches!(framework, "vitest" | "jest" | "cargo:test"));
         let code = if is_built_in {
             "BASE_TEST_FILES_UNAVAILABLE"
         } else {

@@ -26,6 +26,28 @@ pub(crate) fn source_site_is_js_assertion_call(
     line: usize,
     column: usize,
 ) -> bool {
+    source_site_is_js_assertion_call_inner(source, path, line, column, false)
+}
+
+/// Independently verifies that the exact `(line, column)` throw site inside `source`
+/// invokes a genuine promise assertion chain (`expect(...).resolves.<matcher>(...)` or
+/// `expect(...).rejects.<matcher>(...)`), rejecting dormant sync `expect(...)` calls.
+pub(crate) fn source_site_is_js_promise_assertion_call(
+    source: &str,
+    path: Option<&Path>,
+    line: usize,
+    column: usize,
+) -> bool {
+    source_site_is_js_assertion_call_inner(source, path, line, column, true)
+}
+
+fn source_site_is_js_assertion_call_inner(
+    source: &str,
+    path: Option<&Path>,
+    line: usize,
+    column: usize,
+    require_promise_modifier: bool,
+) -> bool {
     let Some(mut offset) = line_col_to_byte_offset(source, line, column) else {
         return false;
     };
@@ -53,6 +75,7 @@ pub(crate) fn source_site_is_js_assertion_call(
 
     let mut finder = CallSiteFinder {
         target: offset,
+        require_promise_modifier,
         matched: false,
     };
     finder.visit_program(&parsed.program);
@@ -61,6 +84,7 @@ pub(crate) fn source_site_is_js_assertion_call(
 
 struct CallSiteFinder {
     target: u32,
+    require_promise_modifier: bool,
     matched: bool,
 }
 
@@ -69,7 +93,7 @@ impl<'a> Visit<'a> for CallSiteFinder {
         if self.matched {
             return;
         }
-        if call_matches_assertion_site(call, self.target) {
+        if call_matches_assertion_site(call, self.target, self.require_promise_modifier) {
             self.matched = true;
             return;
         }
@@ -77,12 +101,12 @@ impl<'a> Visit<'a> for CallSiteFinder {
     }
 
     fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
-        if self.matched {
+        if self.matched || self.require_promise_modifier {
             return;
         }
         let prop_name = member.property.name.as_str();
         if CHAI_TERMINAL_ASSERTION_GETTERS.contains(&prop_name)
-            && let Some(root_span) = resolve_assertion_receiver_root(&member.object, prop_name)
+            && let Some((root_span, _)) = resolve_assertion_receiver_root(&member.object, prop_name)
             && (span_contains_offset(member.property.span, self.target)
                 || span_contains_offset(root_span, self.target))
         {
@@ -95,12 +119,18 @@ impl<'a> Visit<'a> for CallSiteFinder {
 
 /// Checks whether `target` falls on the root `expect`/`assert` identifier or the final
 /// matcher/method identifier of a genuine assertion `CallExpression`.
-fn call_matches_assertion_site(call: &CallExpression<'_>, target: u32) -> bool {
+fn call_matches_assertion_site(
+    call: &CallExpression<'_>,
+    target: u32,
+    require_promise_modifier: bool,
+) -> bool {
     let callee = unwrap_ts_and_parens(&call.callee);
 
     match callee {
         // Direct `assert(...)` or `expect(...)` call.
-        Expression::Identifier(ident) if matches!(ident.name.as_str(), "assert" | "expect") => {
+        Expression::Identifier(ident)
+            if !require_promise_modifier && matches!(ident.name.as_str(), "assert" | "expect") =>
+        {
             span_contains_offset(ident.span, target)
         }
         // Member-rooted assertion call:
@@ -114,7 +144,10 @@ fn call_matches_assertion_site(call: &CallExpression<'_>, target: u32) -> bool {
                 return false;
             }
             let prop_span = member.property.span;
-            if let Some(root_span) = resolve_assertion_receiver_root(&member.object, prop_name) {
+            if let Some((root_span, saw_promise_modifier)) =
+                resolve_assertion_receiver_root(&member.object, prop_name)
+                && (!require_promise_modifier || saw_promise_modifier)
+            {
                 return span_contains_offset(prop_span, target)
                     || span_contains_offset(root_span, target);
             }
@@ -125,20 +158,25 @@ fn call_matches_assertion_site(call: &CallExpression<'_>, target: u32) -> bool {
 }
 
 /// Walks back through a member/call receiver chain from an assertion method/matcher call
-/// and returns the `Span` of the root `expect` or `assert` identifier if the chain is a
-/// genuine assertion chain (`expect`, `assert`, `chai.expect`, `chai.assert`).
-fn resolve_assertion_receiver_root(receiver: &Expression<'_>, final_prop: &str) -> Option<Span> {
+/// and returns `(root_span, saw_promise_modifier)` if the chain is a genuine assertion chain
+/// (`expect`, `assert`, `chai.expect`, `chai.assert`), where `saw_promise_modifier` is `true`
+/// iff `.resolves` or `.rejects` was traversed in the receiver chain.
+fn resolve_assertion_receiver_root(
+    receiver: &Expression<'_>,
+    final_prop: &str,
+) -> Option<(Span, bool)> {
     let mut cur = unwrap_ts_and_parens(receiver);
 
     // Direct `chai.assert(...)` or `chai.expect(...)`.
     if let Expression::Identifier(id) = cur {
         return match id.name.as_str() {
-            "chai" if matches!(final_prop, "assert" | "expect") => Some(id.span),
-            "expect" | "assert" => Some(id.span),
+            "chai" if matches!(final_prop, "assert" | "expect") => Some((id.span, false)),
+            "expect" | "assert" => Some((id.span, false)),
             _ => None,
         };
     }
 
+    let mut saw_promise_modifier = false;
     let mut steps = 0usize;
     while steps < 16 {
         steps += 1;
@@ -146,7 +184,7 @@ fn resolve_assertion_receiver_root(receiver: &Expression<'_>, final_prop: &str) 
         match cur {
             Expression::Identifier(id) => {
                 return if matches!(id.name.as_str(), "expect" | "assert") {
-                    Some(id.span)
+                    Some((id.span, saw_promise_modifier))
                 } else {
                     None
                 };
@@ -155,30 +193,38 @@ fn resolve_assertion_receiver_root(receiver: &Expression<'_>, final_prop: &str) 
                 let prop = member.property.name.as_str();
                 if matches!(prop, "expect" | "assert") {
                     if is_bare_ident(&member.object, "chai") {
-                        return Some(member.property.span);
+                        return Some((member.property.span, saw_promise_modifier));
                     }
                     return None;
                 }
                 if CHAIN_MODIFIERS.contains(&prop) {
+                    if matches!(prop, "resolves" | "rejects") {
+                        saw_promise_modifier = true;
+                    }
                     cur = &member.object;
                     continue;
                 }
                 return None;
             }
             Expression::CallExpression(call) => {
-                return resolve_expect_call_root(&call.callee);
+                return resolve_expect_call_root(&call.callee)
+                    .map(|span| (span, saw_promise_modifier));
             }
             Expression::ChainExpression(chain) => match &chain.expression {
                 ChainElement::CallExpression(call) => {
-                    return resolve_expect_call_root(&call.callee);
+                    return resolve_expect_call_root(&call.callee)
+                        .map(|span| (span, saw_promise_modifier));
                 }
                 ChainElement::StaticMemberExpression(member) => {
                     let prop = member.property.name.as_str();
                     if matches!(prop, "expect" | "assert") {
                         return is_bare_ident(&member.object, "chai")
-                            .then_some(member.property.span);
+                            .then_some((member.property.span, saw_promise_modifier));
                     }
                     if CHAIN_MODIFIERS.contains(&prop) {
+                        if matches!(prop, "resolves" | "rejects") {
+                            saw_promise_modifier = true;
+                        }
                         cur = &member.object;
                         continue;
                     }

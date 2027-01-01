@@ -335,6 +335,8 @@ async fn run_cargo_metadata_process(
             maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
             result_maximum_bytes: None,
             result_files: Vec::new(),
+            readonly_workspace: false,
+            out_assets: Vec::new(),
         };
         match run_container_execution(&backend, &exec, &cwd_str).await {
             Ok(r) => r.process,
@@ -1338,7 +1340,7 @@ pub struct GitRegressionExecOptions {
     pub sync_last_manifest: bool,
     /// Optional per-execution timeout override in milliseconds (`1_000..=600_000`).
     /// When `None`, defaults to `120_000` ms for `cargo-test`, `30_000` ms for `vitest` /
-    /// containers, and `5_000` ms for `node-test` / `bun-test`.
+    /// `jest` / containers, and `15_000` ms for `node-test` / `bun-test`.
     pub timeout_ms: Option<u64>,
     /// Optional required attempts override (`1` for `--mode dev`, `2` for `--mode release`).
     /// Defaults to `None` (`2` attempts, release-sealed).
@@ -1417,6 +1419,7 @@ fn explicit_git_regression_test_adapter_kind(
     {
         for (specifier, kind) in [
             ("vitest", "vitest"),
+            ("@jest/globals", "jest"),
             ("bun:test", "bun-test"),
             ("node:test", "node-test"),
         ] {
@@ -1431,10 +1434,90 @@ fn explicit_git_regression_test_adapter_kind(
 fn default_git_regression_adapter_kind(configured: Option<&str>) -> &'static str {
     match configured {
         Some("vitest") => "vitest",
+        Some("jest") => "jest",
         Some("bun-test") => "bun-test",
         Some("cargo-test") => "cargo-test",
         _ => "node-test",
     }
+}
+
+fn package_json_jest_signal(pkg: &serde_json::Map<String, Value>) -> Option<bool> {
+    let mut has_jest = false;
+    for field in ["dependencies", "devDependencies", "peerDependencies"] {
+        if let Some(deps) = pkg.get(field).and_then(Value::as_object) {
+            if deps.contains_key("vitest") {
+                return None;
+            }
+            if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
+                has_jest = true;
+            }
+        }
+    }
+    if let Some(test_script) = pkg
+        .get("scripts")
+        .and_then(|s| s.get("test"))
+        .and_then(Value::as_str)
+    {
+        if test_script.contains("vitest")
+            || test_script.contains("bun test")
+            || test_script.contains("node --test")
+        {
+            return None;
+        }
+        if test_script.contains("jest") {
+            has_jest = true;
+        }
+    }
+    Some(has_jest)
+}
+
+fn bunfig_has_test_section(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "[test]" || trimmed.starts_with("[test.")
+    })
+}
+
+/// Infers `"jest"` for repositories without `assertledger.config.json` whose root manifest
+/// or `jest.config.*` unambiguously indicates Jest (and not Vitest or Bun test).
+pub fn infer_unambiguous_jest_adapter_from_repo(repository: &Path) -> Option<&'static str> {
+    let has_competing_runner_config = [
+        "vitest.config.js",
+        "vitest.config.cjs",
+        "vitest.config.mjs",
+        "vitest.config.ts",
+        "vitest.config.cts",
+        "vitest.config.mts",
+    ]
+    .iter()
+    .any(|name| repository.join(name).is_file())
+        || bunfig_has_test_section(&repository.join("bunfig.toml"));
+    if has_competing_runner_config {
+        return None;
+    }
+
+    let mut has_jest = [
+        "jest.config.js",
+        "jest.config.cjs",
+        "jest.config.mjs",
+        "jest.config.ts",
+        "jest.config.cts",
+        "jest.config.mts",
+        "jest.config.json",
+    ]
+    .iter()
+    .any(|name| repository.join(name).is_file());
+
+    if let Ok(raw) = std::fs::read_to_string(repository.join("package.json"))
+        && let Ok(Value::Object(pkg)) = serde_json::from_str::<Value>(&raw)
+    {
+        has_jest |= package_json_jest_signal(&pkg)?;
+    }
+
+    has_jest.then_some("jest")
 }
 
 /// Resolves a selected file's adapter, preferring its explicit imports to configuration.
@@ -1494,7 +1577,8 @@ pub async fn detect_git_regression_adapters_at_revision(
     let configured_kind = configured
         .as_ref()
         .and_then(|a| a.get("kind"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .or_else(|| infer_unambiguous_jest_adapter_from_repo(repository));
     let mut loaded: Vec<(String, String)> = Vec::with_capacity(tests.len() + base_tests.len());
     for path in tests.iter().chain(base_tests) {
         let entry = reference
@@ -2798,9 +2882,7 @@ fn validate_control_observations(
 }
 
 struct GitRegressionLimitationContext<'a> {
-    is_cargo_test: bool,
-    is_vitest: bool,
-    is_bun_test: bool,
+    adapter: &'a str,
     inferred_cargo_package: Option<&'a str>,
     neutral_repeats_reference: bool,
     project_neutral_onto_after: bool,
@@ -2821,18 +2903,27 @@ fn append_git_regression_limitations(
         "Git regression qualification covers committed revisions only; dirty checkout content is ignored."
             .to_string(),
     ));
-    lims.push(Value::String(if ctx.is_cargo_test {
-        "Git regression qualification used the native Cargo test adapter on committed revisions."
-            .to_string()
-    } else if ctx.is_vitest {
-        "Git regression qualification used the native Vitest adapter on committed revisions."
-            .to_string()
-    } else if ctx.is_bun_test {
-        "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies."
-            .to_string()
-    } else {
-        "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies."
-            .to_string()
+    lims.push(Value::String(match ctx.adapter {
+        "cargo-test" => {
+            "Git regression qualification used the native Cargo test adapter on committed revisions."
+                .to_string()
+        }
+        "vitest" => {
+            "Git regression qualification used the native Vitest adapter on committed revisions."
+                .to_string()
+        }
+        "jest" => {
+            "Git regression qualification used the native Jest adapter on committed revisions."
+                .to_string()
+        }
+        "bun-test" => {
+            "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies."
+                .to_string()
+        }
+        _ => {
+            "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies."
+                .to_string()
+        }
     }));
     if let Some(inferred_pkg) = ctx.inferred_cargo_package {
         lims.push(Value::String(format!(
@@ -3117,6 +3208,7 @@ fn build_git_regression_campaign_request(
     let [reference, target, neutral] = revisions;
     let is_cargo_test = adapter == "cargo-test";
     let is_vitest = adapter == "vitest";
+    let is_jest = adapter == "jest";
     let is_bun_test = adapter == "bun-test";
     let is_container = container_cfg.is_some();
 
@@ -3135,10 +3227,10 @@ fn build_git_regression_campaign_request(
             m.insert("extraArgs".to_string(), json!(extra));
         }
         Value::Object(m)
-    } else if is_vitest {
+    } else if is_vitest || is_jest {
         let mut m = serde_json::Map::new();
-        m.insert("kind".to_string(), json!("vitest"));
-        m.insert("executable".to_string(), json!("vitest"));
+        m.insert("kind".to_string(), json!(adapter));
+        m.insert("executable".to_string(), json!(adapter));
         m.insert("baseTestFiles".to_string(), json!(base_tests));
         if let Some(cfg_path) = configured_vitest_config {
             m.insert("config".to_string(), json!(cfg_path));
@@ -3173,7 +3265,7 @@ fn build_git_regression_campaign_request(
                 "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"
             ],
         })
-    } else if is_bun_test || is_vitest {
+    } else if is_bun_test || is_vitest || is_jest {
         json!({
             "kind": "trusted-local",
             "acknowledgedUnsafeExecution": true,
@@ -3189,12 +3281,25 @@ fn build_git_regression_campaign_request(
         })
     };
 
-    Ok(json!({
-        "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
-        "repository": {
+    let repository_value = if is_jest {
+        json!({
             "root": snapshot.to_string_lossy(),
             "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
-        },
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": [],
+        })
+    } else {
+        json!({
+            "root": snapshot.to_string_lossy(),
+            "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
+        })
+    };
+
+    Ok(json!({
+        "schemaVersion": if is_jest { "7.0.0" } else if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
+        "repository": repository_value,
         "adapter": adapter_value,
         "isolation": isolation_value,
         "candidateRoots": effective_candidate_roots,
@@ -3271,6 +3376,22 @@ fn build_git_regression_campaign_request(
     }))
 }
 
+fn configured_js_runner_config(
+    configured_adapter_obj: Option<&Value>,
+    adapter: &str,
+) -> Option<String> {
+    if !matches!(adapter, "vitest" | "jest") {
+        return None;
+    }
+    configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some(adapter))
+        .and_then(|a| a.get("config"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_git_regression_in_snapshot(
     options: &GitRegressionOptions,
@@ -3294,18 +3415,13 @@ async fn execute_git_regression_in_snapshot(
     let [reference, target, neutral] = revisions;
     let is_cargo_test = adapter == "cargo-test";
     let is_vitest = adapter == "vitest";
+    let is_jest = adapter == "jest";
     let is_bun_test = adapter == "bun-test";
 
     let mut total_written = write_revision(snapshot_entries.values().copied(), snapshot)?;
     write_inline_rust_snapshot_hosts(snapshot, inline_rust_plans, &mut total_written)?;
 
-    let configured_vitest_config = configured_adapter_obj
-        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("vitest"))
-        .and_then(|a| a.get("config"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
+    let configured_vitest_config = configured_js_runner_config(configured_adapter_obj, adapter);
     let configured_cargo_package = configured_adapter_obj
         .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
         .and_then(|a| a.get("package"))
@@ -3335,6 +3451,7 @@ async fn execute_git_regression_in_snapshot(
         .filter(|v| !v.is_empty());
 
     if !is_vitest
+        && !is_jest
         && !is_bun_test
         && inputs
             .tests
@@ -3366,7 +3483,7 @@ async fn execute_git_regression_in_snapshot(
 
     let default_timeout_ms: u64 = if is_cargo_test {
         120_000
-    } else if inputs.container_cfg.is_some() || is_vitest {
+    } else if inputs.container_cfg.is_some() || is_vitest || is_jest {
         30_000
     } else {
         15_000
@@ -3461,7 +3578,7 @@ async fn execute_git_regression_in_snapshot(
     let verify_opts = VerifyCampaignOptions {
         container_runtime_command: rt_cmd,
         container_transport: rt_transport,
-        vitest_dependency_root: if is_vitest {
+        vitest_dependency_root: if is_vitest || is_jest {
             Some(inputs.repository.clone())
         } else {
             None
@@ -3476,9 +3593,7 @@ async fn execute_git_regression_in_snapshot(
     append_git_regression_limitations(
         &mut source_manifest,
         &GitRegressionLimitationContext {
-            is_cargo_test,
-            is_vitest,
-            is_bun_test,
+            adapter,
             inferred_cargo_package: inferred_cargo_package.as_deref(),
             neutral_repeats_reference: !exec.project_neutral_onto_after
                 && neutral.tree == reference.tree,
@@ -3685,6 +3800,7 @@ async fn qualify(
         .as_ref()
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str)
+        .or_else(|| infer_unambiguous_jest_adapter_from_repo(&inputs.repository))
         .map(String::from);
     let mut base_contents: Vec<(String, String)> = Vec::with_capacity(inputs.base_tests.len());
     for path in &inputs.base_tests {
@@ -3706,7 +3822,7 @@ async fn qualify(
             .map(|(p, c)| (p.as_str(), c.as_str())),
         configured_adapter.as_deref(),
     )?;
-    let is_vitest = adapter == "vitest";
+    let allow_js_runtime_deps = matches!(adapter, "vitest" | "jest");
 
     let selected: HashSet<&str> = inputs.tests.iter().map(String::as_str).collect();
     let snapshot_entries: IndexMap<&str, &GitTreeEntry> = reference
@@ -3725,7 +3841,7 @@ async fn qualify(
             .any(|p| !selected.contains(p.as_str()) && !snapshot_entries.contains_key(p.as_str()))
     });
     if !is_cargo_test {
-        assert_package_boundary(&revisions, is_vitest, topology_changed)?;
+        assert_package_boundary(&revisions, allow_js_runtime_deps, topology_changed)?;
     }
 
     let mut effective_candidate_roots = Vec::new();
@@ -4137,5 +4253,99 @@ mod second {
             nearest_manifest_in_revision(&entries, "tests/root_test.rs").as_deref(),
             Some("Cargo.toml")
         );
+    }
+
+    #[test]
+    fn configured_js_runner_config_stays_bound_to_resolved_adapter() {
+        let vitest_cfg = json!({
+            "kind": "vitest",
+            "executable": "vitest",
+            "config": "vitest.config.ts",
+            "baseTestFiles": ["tests/base.test.ts"]
+        });
+        let jest_cfg = json!({
+            "kind": "jest",
+            "executable": "jest",
+            "config": "jest.config.cjs",
+            "baseTestFiles": ["tests/base.test.js"]
+        });
+
+        assert_eq!(
+            configured_js_runner_config(Some(&vitest_cfg), "vitest").as_deref(),
+            Some("vitest.config.ts")
+        );
+        assert_eq!(configured_js_runner_config(Some(&vitest_cfg), "jest"), None);
+        assert_eq!(
+            configured_js_runner_config(Some(&jest_cfg), "jest").as_deref(),
+            Some("jest.config.cjs")
+        );
+        assert_eq!(configured_js_runner_config(Some(&jest_cfg), "vitest"), None);
+        assert_eq!(
+            configured_js_runner_config(Some(&jest_cfg), "node-test"),
+            None
+        );
+    }
+
+    #[test]
+    fn infer_unambiguous_jest_adapter_allows_bun_lockfile_and_rejects_competing_runners() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-jest-infer-bun-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. Bun as package manager (`bun.lock` + non-test `bunfig.toml`) with Jest config & script -> `Some("jest")`
+        let bun_pm_repo = base.join("bun-pm-jest");
+        std::fs::create_dir_all(&bun_pm_repo).expect("mkdir bun_pm_repo");
+        std::fs::write(bun_pm_repo.join("bun.lock"), "{}\n").expect("write bun.lock");
+        std::fs::write(bun_pm_repo.join("bunfig.toml"), "[install]\nexact = true\n")
+            .expect("write bunfig");
+        std::fs::write(
+            bun_pm_repo.join("jest.config.js"),
+            "module.exports = { testEnvironment: 'node' };\n",
+        )
+        .expect("write jest.config.js");
+        std::fs::write(
+            bun_pm_repo.join("package.json"),
+            r#"{"name":"bun-pm","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"jest"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_pm_repo),
+            Some("jest")
+        );
+
+        // 2. Competing `bunfig.toml` `[test]` section -> `None`
+        let bun_test_cfg_repo = base.join("bun-test-cfg");
+        std::fs::create_dir_all(&bun_test_cfg_repo).expect("mkdir bun_test_cfg_repo");
+        std::fs::write(
+            bun_test_cfg_repo.join("bunfig.toml"),
+            "[test]\ntimeout = 5000\n",
+        )
+        .expect("write bunfig test");
+        std::fs::write(
+            bun_test_cfg_repo.join("package.json"),
+            r#"{"name":"both","devDependencies":{"jest":"^29.7.0"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_test_cfg_repo),
+            None
+        );
+
+        // 3. Competing `scripts.test: "bun test"` -> `None`
+        let bun_script_repo = base.join("bun-script");
+        std::fs::create_dir_all(&bun_script_repo).expect("mkdir bun_script_repo");
+        std::fs::write(
+            bun_script_repo.join("package.json"),
+            r#"{"name":"bun-test-script","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"bun test"}}"#,
+        )
+        .expect("write package.json");
+        assert_eq!(
+            infer_unambiguous_jest_adapter_from_repo(&bun_script_repo),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

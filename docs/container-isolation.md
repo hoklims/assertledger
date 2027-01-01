@@ -14,7 +14,7 @@ In v4 the `bun-test-designated` adapter runs in this backend, and in v6 all four
 (`node-test`, `bun-test`, `vitest`, and `cargo-test`) run directly inside the hardened container
 backend (both `assertledger verify` and `assertledger check`):
 
-- **`node-test` / `bun-test` / `vitest`**: AssertLedger uploads its reporter/preload assets
+- **`node-test` / `bun-test` / `vitest` / `jest`**: AssertLedger uploads its reporter/preload assets
   read-only (`0444`, root-owned) under `/assertledger/reporter/` and reads bounded output files back
   from `/assertledger/out/`. Host `node_modules` is never mounted into the container; provide
   Linux dependencies inside the pinned image (for example via `NODE_PATH`) or in the Linux snapshot.
@@ -44,6 +44,12 @@ so Docker records an immutable `@sha256:DIGEST` repository digest):
   ```dockerfile
   FROM node@sha256:<DIGEST>
   RUN npm install -g vitest@3.2.4
+  ENV NODE_PATH=/usr/local/lib/node_modules
+  ```
+- **Jest (`jest`)**:
+  ```dockerfile
+  FROM node@sha256:<DIGEST>
+  RUN npm install -g jest@29.7.0
   ENV NODE_PATH=/usr/local/lib/node_modules
   ```
 

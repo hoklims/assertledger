@@ -159,6 +159,7 @@ pub(super) fn is_safe_vue_template_param_ident(name: &str) -> bool {
             | "assert"
             | "vi"
             | "vitest"
+            | "jest"
             | "chai"
             | "test"
             | "it"

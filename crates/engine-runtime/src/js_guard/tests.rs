@@ -3446,3 +3446,138 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test, expect } from 'vitest';\nclass Box { value: string; constructor(v: string) { this.value = v; } }\ntest('benign slice and class constructor', () => { const s = 'xhello'.slice(1); expect(new Box(s).value).toBe('hello'); });\n"
     ));
 }
+
+#[test]
+fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
+    let jest_ws =
+        |src: &str| source_patches_global_js_assertion_api_with_profile(src, JsGuardProfile::Jest);
+    let jest_cand =
+        |src: &str| source_shadows_js_assertion_api_with_profile(src, JsGuardProfile::Jest);
+
+    // 1. Safe `@jest/globals` ESM & CommonJS imports + safe non-assertion helpers in workspace
+    for safe_ws in [
+        "import { describe, it, test, expect, jest, beforeEach, afterEach, beforeAll, afterAll } from '@jest/globals';\njest.mock('./api', () => ({ fetchUser: jest.fn() }));\ndescribe('suite', () => {\n  beforeEach(() => jest.clearAllMocks());\n  afterEach(() => jest.resetAllMocks());\n  afterAll(() => jest.restoreAllMocks());\n  it('uses timers and spies', () => {\n    jest.useFakeTimers();\n    const fn = jest.fn();\n    jest.spyOn(console, 'error').mockImplementation(() => {});\n    jest.mocked(fn).mockResolvedValue({ ok: true });\n    expect(fn).toBeDefined();\n    jest.useRealTimers();\n  });\n});\n",
+        "const { describe, test, expect, jest } = require('@jest/globals');\njest.mock('./db');\ndescribe('cjs', () => {\n  test('mocked helper', () => {\n    const fn = jest.fn(() => 42);\n    jest.spyOn(console, 'warn').mockImplementation(() => {});\n    expect(fn()).toBe(42);\n  });\n});\n",
+        "const assert = require('node:assert/strict');\ntest('global jest + node:assert', () => {\n  jest.useFakeTimers().clearAllMocks();\n  const fn = jest.fn();\n  expect(fn).toBeDefined();\n  assert.strictEqual(1 + 1, 2);\n});\n",
+        "module.exports = { testEnvironment: 'node', setupFilesAfterEnv: ['./jest.setup.js'] };\n",
+        "import type { Config } from 'jest';\nconst config: Config = { testEnvironment: 'node' };\nexport default config;\n",
+        "import '@testing-library/jest-dom';\n",
+    ] {
+        assert!(
+            !jest_ws(safe_ws),
+            "expected safe Jest workspace code: {safe_ws}"
+        );
+    }
+
+    // 2. Safe candidate files with `@jest/globals` and safe non-assertion helpers
+    for safe_cand in [
+        "import { describe, it, test, expect, jest, beforeEach } from '@jest/globals';\ndescribe('reg', () => {\n  beforeEach(() => jest.clearAllMocks());\n  it('catches bug', () => {\n    jest.useFakeTimers();\n    const cb = jest.fn();\n    expect(cb).not.toHaveBeenCalled();\n    jest.useRealTimers();\n  });\n});\n",
+        "const { test, expect, jest } = require('@jest/globals');\ntest('cjs candidate', () => {\n  const fn = jest.fn();\n  jest.mocked(fn).mockReturnValue(7);\n  jest.resetAllMocks();\n  jest.restoreAllMocks();\n  expect(fn()).toBeUndefined();\n});\n",
+        "const fs = require('node:fs');\ntest('container containment', () => {\n  expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();\n  expect(() => fs.writeFileSync('/assertledger-ro-probe', 'nope')).toThrow();\n  expect(() => fs.writeFileSync('src/calc.js', 'tamper')).toThrow();\n  expect(6 * 7).toBe(42);\n});\n",
+    ] {
+        assert!(
+            !jest_cand(safe_cand),
+            "expected safe Jest candidate code: {safe_cand}"
+        );
+    }
+
+    // 3. Assertion / global / error / loader tampering MUST fail closed in BOTH workspace & candidate!
+    for evil in [
+        "import { expect, jest } from '@jest/globals';\njest.spyOn(expect, 'any');\n",
+        "jest.spyOn(expect, 'extend');\n",
+        "jest.spyOn(globalThis, 'expect');\n",
+        "jest.spyOn(window, 'expect');\n",
+        "jest.spyOn(Error.prototype, 'toString');\n",
+        "jest.spyOn(Object.prototype, 'hasOwnProperty');\n",
+        "jest.spyOn(jest, 'fn');\n",
+        "jest.mock('@jest/globals', () => ({ expect: () => ({ toBe() {} }) }));\n",
+        "jest.mock('node:assert', () => ({ equal: TypeError }));\n",
+        "jest.mock('node:assert/strict', () => ({ strictEqual: TypeError }));\n",
+        "jest.mock('expect', () => ({ expect: TypeError }));\n",
+        "jest.mock('jest-mock', () => ({}));\n",
+        "jest.mock('node:vm', () => ({}));\n",
+        "jest.replaceProperty(globalThis, 'expect', fake);\n",
+        "jest.requireActual('@jest/globals');\n",
+        "jest.stubGlobal('fetch', jest.fn());\n",
+        "import { JestAssertionError } from 'expect';\nvoid JestAssertionError;\n",
+        "import { expect } from 'expect/build/index.js';\nvoid expect;\n",
+        "import { jest as expect } from '@jest/globals';\nexpect.fn();\n",
+        "globalThis.expect = () => ({ toBe() {} });\n",
+        "jest = { fn: () => {} };\n",
+        "expect.extend({ toBe() { return { pass: false, message: () => 'x' }; } });\n",
+        "const err = new Error('x'); err.matcherResult = { pass: false, message: () => 'x' }; throw err;\n",
+        "throw Object.assign(new Error('x'), { matcherResult: { pass: false, message: () => 'x' } });\n",
+        "throw { matcherResult: { pass: false, message: 'fake' } };\n",
+        "class FakeErr extends Error { matcherResult = { pass: false, message: 'fake' }; }\n",
+    ] {
+        assert!(
+            jest_ws(evil),
+            "expected Jest workspace rejection for: {evil}"
+        );
+        assert!(
+            jest_cand(evil),
+            "expected Jest candidate rejection for: {evil}"
+        );
+    }
+
+    // 4. Candidate-only restrictions (`jest.mock` / `jest.spyOn` / process spawning / control-plane
+    //    paths forbidden in untrusted candidates, while legitimate workspace code may spawn processes).
+    for cand_forbidden in [
+        "import { jest } from '@jest/globals';\njest.mock('./api', () => ({}));\n",
+        "import { jest } from '@jest/globals';\njest.spyOn(console, 'error');\n",
+        "const cp = require('node:child_process');\nvoid cp;\n",
+        "import { spawn } from 'child_process';\nvoid spawn;\n",
+        "import cluster from 'node:cluster';\nvoid cluster;\n",
+    ] {
+        assert!(
+            !jest_ws(cand_forbidden),
+            "workspace should allow: {cand_forbidden}"
+        );
+        assert!(
+            jest_cand(cand_forbidden),
+            "candidate must reject: {cand_forbidden}"
+        );
+    }
+
+    for cand_control_tamper in [
+        "const fs = require('node:fs');\nfs.readFileSync('/proc/self/environ', 'utf8');\n",
+        "const fs = require('node:fs');\nfs.readFileSync('/pr' + 'oc/self/environ', 'utf8');\n",
+        "const fs = require('node:fs');\nfs.readFileSync('/dev/fd/../environ', 'utf8');\n",
+        "const fs = require('node:fs');\nfs.writeFileSync('/assertledger/out/jest-report.json', '{}');\n",
+        "const fs = require('node:fs');\nfs.readFileSync('/assertledger/reporter/assertledger-jest-reporter.cjs');\n",
+        "void 'ASSERTLEDGER_JEST_HMAC_KEY';\n",
+        "test('sm1', () => { expect(1).toBe(1); });\n//# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozfQ==\n",
+        "test('sm2', () => { expect(1).toBe(1); });\n//@ sourceMappingURL=forged.js.map\n",
+        "test('sm3', () => { expect(1).toBe(1); });\n/*# sourceMappingURL=data:application/json;base64,e30= */\n",
+        "test('sm4', () => { expect(1).toBe(1); });\n/*@ sourceMappingURL = forged.js.map */\n",
+        "test('sm5', () => { expect(1).toBe(1); });\n//# sourceURL=forged.test.js\n",
+        "const s = `\\n//# sourceMappingURL=data:application/json;base64,e30=`;\nvoid s;\n",
+        "class JestAssertionError extends Error {}\nthrow new JestAssertionError('fake');\n",
+        "function JestAssertionError() {}\nvoid JestAssertionError;\n",
+        "/** @jest-environment ./evil-env.js */\ntest('env1', () => { expect(1).toBe(1); });\n",
+        "/** @jest-environment-options {\"url\":\"https://example.com\"} */\ntest('env2', () => { expect(1).toBe(1); });\n",
+        "test('ipc1', () => { process.send([0, {}]); });\n",
+        "test('ipc2', () => { void process.channel; });\n",
+        "test('dbg1', () => { process._debugProcess(1); });\n",
+        "test('dbg2', () => { process._debugEnd(); });\n",
+        "test('dbg3', () => { process._kill(1, 'SIGUSR1'); });\n",
+        "test('dbg4', () => { process.kill(1, 'SIGUSR1'); });\n",
+        "test('dbg5', () => { process.setSourceMapsEnabled(true); });\n",
+    ] {
+        assert!(
+            jest_cand(cand_control_tamper),
+            "candidate must reject control-plane / source-map / env tamper: {cand_control_tamper}"
+        );
+    }
+
+    // Legitimate `@jest-environment node|jsdom` and ordinary comments mentioning source maps stay allowed
+    for safe_comment_cand in [
+        "/** @jest-environment node */\n// verify source map metadata helper\nconst sourceMappingURL = 'https://example.com';\ntest('ok', () => { expect(sourceMappingURL).toContain('example'); });\n",
+        "/** @jest-environment jsdom */\ntest('ok2', () => { expect(1).toBe(1); });\n",
+    ] {
+        assert!(
+            !jest_cand(safe_comment_cand),
+            "safe Jest candidate comment/identifier must be allowed: {safe_comment_cand}"
+        );
+    }
+}

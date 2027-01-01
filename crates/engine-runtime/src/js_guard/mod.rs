@@ -23,13 +23,23 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsGuardProfile {
     Vitest,
+    Jest,
 }
 
 impl JsGuardProfile {
-    /// Primary test-runner utility namespace (e.g. `vi` for Vitest, future `jest` for Jest).
+    /// Primary test-runner utility namespace (`vi` for Vitest, `jest` for Jest).
     pub(crate) fn runner_helper_name(self) -> &'static str {
         match self {
             Self::Vitest => "vi",
+            Self::Jest => "jest",
+        }
+    }
+
+    /// Primary test-runner module specifier (`vitest` for Vitest, `@jest/globals` for Jest).
+    pub(crate) fn primary_runner_module(self) -> &'static str {
+        match self {
+            Self::Vitest => "vitest",
+            Self::Jest => "@jest/globals",
         }
     }
 
@@ -40,6 +50,13 @@ impl JsGuardProfile {
                 "vitest",
                 "@vitest/expect",
                 "chai",
+                "node:assert",
+                "node:assert/strict",
+                "assert",
+                "assert/strict",
+            ],
+            Self::Jest => &[
+                "@jest/globals",
                 "node:assert",
                 "node:assert/strict",
                 "assert",
@@ -75,6 +92,20 @@ impl JsGuardProfile {
                 "TestContext",
                 "TaskContext",
             ],
+            Self::Jest => &[
+                "describe",
+                "it",
+                "test",
+                "xdescribe",
+                "xit",
+                "xtest",
+                "fdescribe",
+                "fit",
+                "beforeEach",
+                "afterEach",
+                "beforeAll",
+                "afterAll",
+            ],
         }
     }
 
@@ -89,6 +120,7 @@ impl JsGuardProfile {
                 "onTestFailed",
                 "onTestFinished",
             ],
+            Self::Jest => &["beforeEach", "afterEach", "beforeAll", "afterAll"],
         }
     }
 
@@ -101,7 +133,7 @@ impl JsGuardProfile {
         if self.is_trusted_assertion_module(spec) {
             return false;
         }
-        self.is_trusted_assertion_module(base)
+        let common = self.is_trusted_assertion_module(base)
             || base.starts_with("node:assert/")
             || base.starts_with("assert/")
             || base.starts_with("vitest/")
@@ -109,7 +141,22 @@ impl JsGuardProfile {
             || base.starts_with("chai/")
             || base.contains("/node_modules/vitest")
             || base.contains("/node_modules/chai")
-            || base.contains("/node_modules/@vitest")
+            || base.contains("/node_modules/@vitest");
+        match self {
+            Self::Vitest => common,
+            Self::Jest => {
+                common
+                    || base == "jest"
+                    || base.starts_with("jest/")
+                    || base.starts_with("jest-")
+                    || base.starts_with("@jest/")
+                    || base == "expect"
+                    || base.starts_with("expect/")
+                    || base.contains("/node_modules/@jest")
+                    || base.contains("/node_modules/jest")
+                    || base.contains("/node_modules/expect")
+            }
+        }
     }
 }
 
@@ -127,9 +174,26 @@ pub(crate) fn source_site_is_js_assertion_call_for_path(
     callsite::source_site_is_js_assertion_call(source, path, line, column)
 }
 
+pub(crate) fn source_site_is_js_promise_assertion_call_for_path(
+    source: &str,
+    path: Option<&Path>,
+    line: usize,
+    column: usize,
+) -> bool {
+    callsite::source_site_is_js_promise_assertion_call(source, path, line, column)
+}
+
 #[cfg(test)]
 pub(crate) fn source_patches_global_js_assertion_api(source: &str) -> bool {
     policy::source_patches_global_js_assertion_api(source, None, JsGuardProfile::Vitest)
+}
+
+#[cfg(test)]
+pub(crate) fn source_patches_global_js_assertion_api_with_profile(
+    source: &str,
+    profile: JsGuardProfile,
+) -> bool {
+    policy::source_patches_global_js_assertion_api(source, None, profile)
 }
 
 #[cfg(test)]
@@ -137,9 +201,25 @@ pub(crate) fn source_shadows_js_assertion_api(source: &str) -> bool {
     policy::source_shadows_js_assertion_api(source, None, JsGuardProfile::Vitest)
 }
 
+#[cfg(test)]
+pub(crate) fn source_shadows_js_assertion_api_with_profile(
+    source: &str,
+    profile: JsGuardProfile,
+) -> bool {
+    policy::source_shadows_js_assertion_api(source, None, profile)
+}
+
 pub(crate) fn workspace_shadows_js_assertion_api(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
 ) -> bool {
     workspace::workspace_shadows_js_assertion_api(workspace, cand_sources, JsGuardProfile::Vitest)
+}
+
+pub(crate) fn workspace_shadows_js_assertion_api_with_profile(
+    workspace: &Path,
+    cand_sources: &HashMap<String, String>,
+    profile: JsGuardProfile,
+) -> bool {
+    workspace::workspace_shadows_js_assertion_api(workspace, cand_sources, profile)
 }

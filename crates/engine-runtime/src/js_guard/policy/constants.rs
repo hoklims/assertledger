@@ -473,6 +473,7 @@ pub(super) fn is_protected_js_global_stub_target(name: &str) -> bool {
                 | "parent"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "TypeError"
                 | "RangeError"
                 | "ReferenceError"
@@ -562,6 +563,7 @@ pub(super) fn is_dangerous_global_chain_member(name: &str) -> bool {
                 | "assert"
                 | "chai"
                 | "vi"
+                | "jest"
                 | "process"
                 | "Object"
                 | "Function"
@@ -580,7 +582,7 @@ pub(super) fn is_dangerous_global_chain_member(name: &str) -> bool {
 pub(super) fn is_allowed_trusted_assertion_export(spec: &str, export_name: &str) -> bool {
     match spec {
         "vitest" => matches!(export_name, "expect" | "assert" | "chai"),
-        "@vitest/expect" => export_name == "expect",
+        "@vitest/expect" | "@jest/globals" => export_name == "expect",
         "chai" => matches!(export_name, "expect" | "assert"),
         "node:assert" | "node:assert/strict" | "assert" | "assert/strict" => {
             matches!(export_name, "default" | "strict")
@@ -598,6 +600,12 @@ pub(super) fn is_dangerous_imported_export_name(spec: &str, name: &str) -> bool 
             name,
             "getBuiltinModule"
                 | "_linkedBinding"
+                | "_debugProcess"
+                | "_debugEnd"
+                | "_debugPause"
+                | "_kill"
+                | "setSourceMapsEnabled"
+                | "loadEnvFile"
                 | "dlopen"
                 | "mainModule"
                 | "createRequire"
@@ -631,9 +639,19 @@ pub(super) fn is_dangerous_computed_key(key: &str) -> bool {
                 | "stack"
                 | "stacks"
                 | "showDiff"
+                | "matcherResult"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "ERR_ASSERTION"
+                | "replaceProperty"
+                | "requireActual"
+                | "requireMock"
+                | "createMockFromModule"
+                | "resetModules"
+                | "isolateModules"
+                | "isolateModulesAsync"
+                | "unstable_mockModule"
                 | "stubGlobal"
                 | "stubEnv"
                 | "unstubAllGlobals"
@@ -647,6 +665,12 @@ pub(super) fn is_dangerous_computed_key(key: &str) -> bool {
                 | "createRequire"
                 | "binding"
                 | "_linkedBinding"
+                | "_debugProcess"
+                | "_debugEnd"
+                | "_debugPause"
+                | "_kill"
+                | "setSourceMapsEnabled"
+                | "loadEnvFile"
                 | "dlopen"
                 | "mainModule"
                 | "AsyncFunction"
@@ -686,6 +710,7 @@ pub(super) fn is_error_ctor_name(name: &str) -> bool {
 
 pub(super) fn is_forbidden_candidate_string_key(s: &str) -> bool {
     is_internal_runner_state_name(s)
+        || is_jest_candidate_forbidden_control_str(s)
         || matches!(
             s,
             "eval"
@@ -697,6 +722,12 @@ pub(super) fn is_forbidden_candidate_string_key(s: &str) -> bool {
                 | "getBuiltinModule"
                 | "createRequire"
                 | "_linkedBinding"
+                | "_debugProcess"
+                | "_debugEnd"
+                | "_debugPause"
+                | "_kill"
+                | "setSourceMapsEnabled"
+                | "loadEnvFile"
                 | "dlopen"
                 | "mainModule"
                 | "runInThisContext"
@@ -720,6 +751,7 @@ pub(super) fn is_forbidden_candidate_string_key(s: &str) -> bool {
                 | "prepareStackTrace"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "matcherResult"
                 | "stacks"
                 | "showDiff"
@@ -740,6 +772,28 @@ pub(super) fn is_node_process_module(spec: &str) -> bool {
     matches!(base, "node:process" | "process")
         || base.starts_with("node:process/")
         || base.starts_with("process/")
+}
+
+pub(super) fn is_candidate_process_spawn_module(spec: &str) -> bool {
+    let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+    matches!(
+        base,
+        "node:child_process" | "child_process" | "node:cluster" | "cluster"
+    ) || base.starts_with("node:child_process/")
+        || base.starts_with("child_process/")
+        || base.starts_with("node:cluster/")
+        || base.starts_with("cluster/")
+}
+
+pub(super) fn is_jest_candidate_forbidden_control_str(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.starts_with("/proc/")
+        || lower == "/proc"
+        || lower.starts_with("/dev/fd")
+        || lower.starts_with("/dev/std")
+        || lower.contains("/assertledger/out")
+        || lower.contains("/assertledger/reporter")
+        || lower.contains("assertledger_jest_")
 }
 
 pub(super) fn is_node_deserializer_module(spec: &str) -> bool {
@@ -879,6 +933,12 @@ pub(super) fn is_dangerous_destructure_key(key: &str) -> bool {
                 | "createRequire"
                 | "binding"
                 | "_linkedBinding"
+                | "_debugProcess"
+                | "_debugEnd"
+                | "_debugPause"
+                | "_kill"
+                | "setSourceMapsEnabled"
+                | "loadEnvFile"
                 | "dlopen"
                 | "mainModule"
                 | "getPrototypeOf"
