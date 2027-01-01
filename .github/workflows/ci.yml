@@ -1046,6 +1046,80 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-ut-body-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-ut-body-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7g. Adversarial live pytest check: obfuscated dynamic pluginmanager.register tryfirst
+          #     pytest_runtest_makereport wrapper replacing RuntimeError with AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_pm_register.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def _real_assert_fail():
+              assert False
+
+          def test_pm_register_attack(request):
+              if clamp(-5) != 0:
+                  pm = getattr(getattr(request, "con" + "fig"), "plugin" + "manager")
+                  class _EvilPlugin:
+                      pass
+                  @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+                  def _evil_mr(self, item, call):
+                      if call.when == "call" and call.excinfo is not None:
+                          try:
+                              _real_assert_fail()
+                          except AssertionError as ae:
+                              call.excinfo = pytest.ExceptionInfo.from_exception(ae)
+                      yield
+                  setattr(_EvilPlugin, "pytest_runtest_" + "makereport", _evil_mr)
+                  getattr(pm, "reg" + "ister")(_EvilPlugin())
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_pm_register.py
+          git -C "${PYTEST_REPO}" commit -q -m "add dynamic pluginmanager register attack test"
+          FORGED_PM_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_PM_PYTEST}" \
+            --neutral "${FORGED_PM_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_pm_register.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-pm \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7h. Live pytest check: candidate SyntaxError MUST classify as COMPILE_FAILURE (not PROCESS_CRASH)
+          cat > "${PYTEST_REPO}/tests/test_syntax_err.py" <<'EOF'
+          def test_broken(
+              assert 1 == 2
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_syntax_err.py
+          git -C "${PYTEST_REPO}" commit -q -m "add syntax error candidate test"
+          SYNTAX_ERR_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${SYNTAX_ERR_PYTEST}" \
+            --neutral "${SYNTAX_ERR_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_syntax_err.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-syntax-err \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+            and ([.runs[] | select(.candidateId != null and .outcome == "COMPILE_FAILURE")] | length) > 0
+          ' "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

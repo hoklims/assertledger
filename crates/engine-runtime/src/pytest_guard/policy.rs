@@ -89,6 +89,13 @@ const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "setitimer",
     "raise_signal",
     "pthread_kill",
+    "pluginmanager",
+    "_plugin2hookcallers",
+    "_hookimpls",
+    "_name2plugin",
+    "ihook",
+    "_path2hookproxy",
+    "gethookproxy",
 ];
 
 const ASSIGNMENT_OPS: &[&str] = &[
@@ -106,6 +113,7 @@ struct FileAliases {
     sys_exit_names: HashSet<String>,
     unittest_names: HashSet<String>,
     importlib_names: HashSet<String>,
+    pluginmanager_names: HashSet<String>,
 }
 
 impl FileAliases {
@@ -119,6 +127,7 @@ impl FileAliases {
         s.os_names.insert("os".to_string());
         s.unittest_names.insert("unittest".to_string());
         s.importlib_names.insert("importlib".to_string());
+        s.pluginmanager_names.insert("pluginmanager".to_string());
         s
     }
 }
@@ -149,6 +158,24 @@ fn is_protected_global_binding(name: &str) -> bool {
         || FORBIDDEN_PYTEST_HOOKS.contains(&name)
 }
 
+fn rhs_ends_with_pluginmanager(rhs: &[PyToken], aliases: &FileAliases) -> bool {
+    let Some(last) = rhs.last() else {
+        return false;
+    };
+    if last.kind != PyTokenKind::Ident {
+        return false;
+    }
+    if aliases.pluginmanager_names.contains(&last.text) {
+        return rhs.len() == 1
+            || rhs
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| rhs.get(idx))
+                .is_some_and(|t| t.text == ".");
+    }
+    false
+}
+
 fn propagate_alias_assignment(tokens: &[PyToken], aliases: &mut FileAliases) {
     let Some(lhs) = tokens.first().filter(|t| t.kind == PyTokenKind::Ident) else {
         return;
@@ -157,6 +184,10 @@ fn propagate_alias_assignment(tokens: &[PyToken], aliases: &mut FileAliases) {
         return;
     }
     let rhs = tokens.get(2..).unwrap_or(&[]);
+    if rhs_ends_with_pluginmanager(rhs, aliases) {
+        aliases.pluginmanager_names.insert(lhs.text.clone());
+        return;
+    }
     if let [r] = rhs
         && r.kind == PyTokenKind::Ident
     {
@@ -754,12 +785,15 @@ fn check_setattr_delattr_and_monkeypatch(tokens: &[PyToken], aliases: &FileAlias
                 "unregister"
                     | "set_blocked"
                     | "register"
+                    | "add_hookspecs"
                     | "get_plugin"
                     | "get_plugins"
                     | "list_name_plugin"
             )
             && i >= 2
-            && tokens.get(i - 2).is_some_and(|p| p.text == "pluginmanager")
+            && tokens
+                .get(i - 2)
+                .is_some_and(|p| aliases.pluginmanager_names.contains(&p.text))
         {
             return true;
         }

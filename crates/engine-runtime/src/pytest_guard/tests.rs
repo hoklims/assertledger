@@ -299,6 +299,30 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "conftest pytest_runtest_call hijack",
         ),
         (
+            "def test_alias_pm(request):\n    pm = request.config.pluginmanager\n    pm.register(object())\n",
+            false,
+            true,
+            "aliased request.config.pluginmanager registration in candidate",
+        ),
+        (
+            "def helper(cfg):\n    pm = cfg.pluginmanager\n    pm.register(object())\n",
+            false,
+            false,
+            "aliased pluginmanager registration in helper module",
+        ),
+        (
+            "def test_ihook(request):\n    h = request.node.ihook\n    assert h\n",
+            false,
+            true,
+            "request.node.ihook access in candidate",
+        ),
+        (
+            "def test_getattr_pm(request):\n    pm = getattr(request.config, 'pluginmanager')\n    assert pm\n",
+            false,
+            true,
+            "getattr pluginmanager access in candidate",
+        ),
+        (
             "def pytest_runtest_protocol(item, nextitem):\n    pass\n",
             true,
             false,

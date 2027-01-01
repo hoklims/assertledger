@@ -433,6 +433,11 @@ def pytest_sessionfinish(session, exitstatus):
     sys.audit("_assertledger_pytest_ev", "sessionfinish", session, exitstatus)
 
 
+def pytest_plugin_registered(plugin, manager):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "plugin_registered", plugin, manager)
+
+
 def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box):
     import _hashlib as _al_c_hashlib
     import _json as _al_c_json
@@ -585,6 +590,7 @@ def _install_recorder_hook(
     _REAL_TRACEBACK_TYPE = _al_types.TracebackType
     _REAL_FRAME_TYPE = _al_types.FrameType
     _REAL_CODE_TYPE = _al_types.CodeType
+    _REAL_GEN_TYPE = _al_types.GeneratorType
     _REAL_MEMBER_DESC_TYPE = _al_types.MemberDescriptorType
     _REAL_GETSET_DESC_TYPE = _al_types.GetSetDescriptorType
     _TB_FRAME_GET = _REAL_TRACEBACK_TYPE.tb_frame.__get__
@@ -593,9 +599,31 @@ def _install_recorder_hook(
     _TB_NEXT_GET = _REAL_TRACEBACK_TYPE.tb_next.__get__
     _FRAME_CODE_GET = _REAL_FRAME_TYPE.f_code.__get__
     _FRAME_BACK_GET = _REAL_FRAME_TYPE.f_back.__get__
+    _FRAME_LOCALS_GET = _REAL_FRAME_TYPE.f_locals.__get__
+    _GEN_CODE_GET = _REAL_GEN_TYPE.gi_code.__get__
     _CODE_FILENAME_GET = _REAL_CODE_TYPE.co_filename.__get__
     _CODE_BYTES_GET = _REAL_CODE_TYPE.co_code.__get__
     _BASEEXC_TB_GET = _REAL_BASE_EXCEPTION.__traceback__.__get__
+    _FRAME_LOCALS_TYPE = _REAL_TYPE(_al_sys._getframe(0).f_locals)
+    _FRAME_LOCALS_GET_KEY = _FRAME_LOCALS_TYPE.get
+    _CRITICAL_HOOK_NAMES = (
+        "pytest_runtest_makereport",
+        "pytest_runtest_protocol",
+        "pytest_runtest_call",
+        "pytest_runtest_logreport",
+        "pytest_runtest_logstart",
+        "pytest_runtest_logfinish",
+        "pytest_pyfunc_call",
+        "pytest_exception_interact",
+        "pytest_sessionfinish",
+        "pytest_terminal_summary",
+        "pytest_assertrepr_compare",
+        "pytest_report_teststatus",
+        "pytest_internalerror",
+        "pytest_keyboard_interrupt",
+        "pytest_collectreport",
+        "pytest_plugin_registered",
+    )
     _MISSING = _al_builtins.object()
     _REAL_PATH_TYPES = frozenset(
         t
@@ -751,6 +779,8 @@ def _install_recorder_hook(
         _REAL_PYTEST_APPROX = None
 
     _SESSION_REF = [None]
+    _COLLECTION_FINISHED = [False]
+    _LOCKED_PM_SNAP = [None]
     _COLLECTED_ITEMS = {}
     _PENDING_MAKEREPORT = {}
     _SEEN_ITEM_PHASES = set()
@@ -881,6 +911,115 @@ def _install_recorder_hook(
             if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
                 return True
         return False
+
+    def _caller_hookimpls_list(caller):
+        impls = _raw_attr(caller, "_hookimpls", None)
+        if _REAL_TYPE(impls) is _REAL_LIST:
+            return impls
+        nw = _raw_attr(caller, "_nonwrappers", None)
+        wr = _raw_attr(caller, "_wrappers", None)
+        if _REAL_TYPE(nw) is _REAL_LIST or _REAL_TYPE(wr) is _REAL_LIST:
+            out = []
+            if _REAL_TYPE(nw) is _REAL_LIST:
+                out.extend(nw)
+            if _REAL_TYPE(wr) is _REAL_LIST:
+                out.extend(wr)
+            return out
+        return None
+
+    def _plugin_has_untrusted_critical_hook(plugin):
+        if plugin is None:
+            return False
+        cls = _REAL_TYPE(plugin)
+        for hname in _CRITICAL_HOOK_NAMES:
+            fn = _raw_attr(plugin, hname, None)
+            if fn is None:
+                for base in _REAL_TYPE_GETATTR(cls, "__mro__"):
+                    bdict = _REAL_TYPE_GETATTR(base, "__dict__")
+                    if hname in bdict:
+                        fn = bdict[hname]
+                        break
+            if fn is None:
+                continue
+            code = _raw_attr(fn, "__code__", None)
+            if code is None:
+                inner_fn = _raw_attr(fn, "__func__", None)
+                if inner_fn is not None:
+                    code = _raw_attr(inner_fn, "__code__", None)
+            if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+                return True
+            if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                return True
+        return False
+
+    def _snapshot_plugin_manager(session):
+        if session is None:
+            return (None, True)
+        config = _raw_attr(session, "config", None)
+        if config is None:
+            return (None, True)
+        pm = _raw_attr(config, "pluginmanager", None)
+        if pm is None:
+            return (None, True)
+        pm_hook = _raw_attr(pm, "hook", None)
+        cfg_hook = _raw_attr(config, "hook", None)
+        if cfg_hook is not None and pm_hook is not None and cfg_hook is not pm_hook:
+            return (None, False)
+        p2h = _raw_attr(pm, "_plugin2hookcallers", None)
+        if p2h is not None and _REAL_TYPE(p2h) is not _REAL_DICT:
+            return (None, False)
+        plugin_ids = _REAL_TUPLE(_REAL_ID(k) for k in p2h) if p2h is not None else None
+        hook_snaps = []
+        if pm_hook is not None:
+            for hname in _CRITICAL_HOOK_NAMES:
+                caller = _raw_attr(pm_hook, hname, None)
+                if caller is None:
+                    continue
+                impls = _caller_hookimpls_list(caller)
+                if impls is None:
+                    continue
+                entries = []
+                for impl in impls:
+                    fn = _raw_attr(impl, "function", None)
+                    code = _raw_attr(fn, "__code__", None)
+                    if code is None:
+                        inner = _raw_attr(fn, "__func__", None)
+                        if inner is not None:
+                            code = _raw_attr(inner, "__code__", None)
+                    if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+                        return (None, False)
+                    if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                        return (None, False)
+                    entries.append((impl, _raw_attr(impl, "plugin", None), fn, code))
+                hook_snaps.append((hname, caller, _REAL_TUPLE(entries)))
+        return ((config, pm, pm_hook, plugin_ids, _REAL_TUPLE(hook_snaps)), True)
+
+    def _verify_plugin_manager_locked():
+        locked = _LOCKED_PM_SNAP[0]
+        if locked is None:
+            return True
+        cur, ok = _snapshot_plugin_manager(_SESSION_REF[0])
+        if not ok or cur is None:
+            return False
+        if (
+            cur[0] is not locked[0]
+            or cur[1] is not locked[1]
+            or cur[2] is not locked[2]
+            or cur[3] != locked[3]
+            or _REAL_LEN(cur[4]) != _REAL_LEN(locked[4])
+        ):
+            return False
+        for idx in range(_REAL_LEN(locked[4])):
+            lh = locked[4][idx]
+            ch = cur[4][idx]
+            if lh[0] != ch[0] or lh[1] is not ch[1] or _REAL_LEN(lh[2]) != _REAL_LEN(ch[2]):
+                return False
+            for j in range(_REAL_LEN(lh[2])):
+                le = lh[2][j]
+                ce = ch[2][j]
+                if le[0] is not ce[0] or le[1] is not ce[1] or le[2] is not ce[2] or le[3] is not ce[3]:
+                    return False
+        return True
 
     def _check_runtime_integrity():
         if _raw_attr(_al_builtins, "AssertionError", None) is not _REAL_ASSERTION_ERROR:
@@ -1211,6 +1350,15 @@ def _install_recorder_hook(
 
     def _handle_plugin_event(args):
         kind = args[0] if args else ""
+        if kind == "plugin_registered":
+            _check_runtime_integrity()
+            if _COLLECTION_FINISHED[0]:
+                _STATE["tampered"] = True
+                return
+            plugin = args[1] if _REAL_LEN(args) > 1 else None
+            if _plugin_has_untrusted_critical_hook(plugin):
+                _STATE["tampered"] = True
+            return
         if kind == "sessionstart":
             _check_runtime_integrity()
             session = args[1]
@@ -1220,6 +1368,10 @@ def _install_recorder_hook(
             if _SESSION_REF[0] is None:
                 _SESSION_REF[0] = session
             elif session is not _SESSION_REF[0]:
+                _STATE["tampered"] = True
+                return
+            _snap, pm_ok = _snapshot_plugin_manager(session)
+            if not pm_ok:
                 _STATE["tampered"] = True
             return
         if kind == "collection_finish":
@@ -1258,6 +1410,12 @@ def _install_recorder_hook(
                 if fp:
                     counts[fp] = counts.get(fp, 0) + 1
             _STATE["collectedByFile"] = counts
+            _COLLECTION_FINISHED[0] = True
+            pm_snap, pm_ok = _snapshot_plugin_manager(session)
+            if not pm_ok:
+                _STATE["tampered"] = True
+            else:
+                _LOCKED_PM_SNAP[0] = pm_snap
             return
         if kind == "collectreport":
             _check_runtime_integrity()
@@ -1284,7 +1442,13 @@ def _install_recorder_hook(
             return
         if kind == "makereport_pre":
             _check_runtime_integrity()
+            if not _verify_plugin_manager_locked():
+                _STATE["tampered"] = True
+                return
             item, call = args[1], args[2]
+            if _raw_attr(item, "ihook", _MISSING) is not _MISSING:
+                _STATE["tampered"] = True
+                return
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item:
@@ -1375,6 +1539,9 @@ def _install_recorder_hook(
             return
         if kind == "makereport":
             _check_runtime_integrity()
+            if not _verify_plugin_manager_locked():
+                _STATE["tampered"] = True
+                return
             item, call, report = args[1], args[2], args[3]
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
@@ -1534,6 +1701,8 @@ def _install_recorder_hook(
             _STATE["abortedEarly"] = True
             return
         if kind == "sessionfinish":
+            if not _verify_plugin_manager_locked():
+                _STATE["tampered"] = True
             session = args[1]
             if _SESSION_REF[0] is not None and session is not _SESSION_REF[0]:
                 _STATE["tampered"] = True
@@ -1552,11 +1721,58 @@ def _install_recorder_hook(
 
     _in_rec = [False]
 
+    def _verify_multicall_frame(outer):
+        try:
+            fl = _FRAME_LOCALS_GET(outer)
+        except Exception:
+            return True
+        if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+            return True
+        himpls = _FRAME_LOCALS_GET_KEY(fl, "hook_impls", None)
+        if _REAL_TYPE(himpls) is _REAL_LIST:
+            for impl in himpls:
+                fn = _raw_attr(impl, "function", None)
+                code = _raw_attr(fn, "__code__", None)
+                if code is None:
+                    inner = _raw_attr(fn, "__func__", None)
+                    if inner is not None:
+                        code = _raw_attr(inner, "__code__", None)
+                if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+                    return False
+                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                    return False
+        tdowns = _FRAME_LOCALS_GET_KEY(fl, "teardowns", None)
+        if _REAL_TYPE(tdowns) is _REAL_LIST:
+            for td in tdowns:
+                elems = td if _REAL_TYPE(td) is _REAL_TUPLE else (td,)
+                for el in elems:
+                    if _REAL_TYPE(el) is _REAL_GEN_TYPE:
+                        code = _GEN_CODE_GET(el)
+                        if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                            return False
+                    else:
+                        fn = _raw_attr(el, "function", None)
+                        if fn is not None:
+                            code = _raw_attr(fn, "__code__", None)
+                            if _REAL_TYPE(code) is _REAL_CODE_TYPE and _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                                return False
+        return True
+
     def _caller_stack_is_authentic(outer, kind):
         if outer is None or _REAL_TYPE(outer) is not _REAL_FRAME_TYPE:
             return False
         if direct_dispatcher_codes and _FRAME_CODE_GET(outer) not in direct_dispatcher_codes:
             return False
+        if kind in (
+            "makereport_pre",
+            "makereport",
+            "sessionfinish",
+            "collectreport",
+            "internalerror",
+            "keyboard_interrupt",
+        ):
+            if not _verify_multicall_frame(outer):
+                return False
         req_ancestors = None
         if kind in ("makereport_pre", "makereport") and makereport_ancestor_codes:
             req_ancestors = makereport_ancestor_codes
@@ -2033,6 +2249,7 @@ def _bootstrap():
         pytest_internalerror.__code__,
         pytest_keyboard_interrupt.__code__,
         pytest_sessionfinish.__code__,
+        pytest_plugin_registered.__code__,
     }
     allowed_emit_code_box = [None]
     _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
@@ -2695,12 +2912,14 @@ async fn run_pytest_locally(
 ) -> Result<PytestRunOutput, String> {
     let plugin_dir = ctx.run_dir.join("pytest-plugin");
     let pycache_dir = ctx.run_dir.join("pycache");
+    let out_dir = ctx.run_dir.join("pytest-out");
     std::fs::create_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&pycache_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let plugin_path = plugin_dir.join(PYTEST_PLUGIN_ASSET_NAME);
     let runner_path = plugin_dir.join(PYTEST_RUNNER_ASSET_NAME);
-    let meta_path = ctx.run_dir.join(PYTEST_META_FILE_NAME);
-    let key_path = ctx.run_dir.join(PYTEST_KEY_FILE_NAME);
+    let meta_path = out_dir.join(PYTEST_META_FILE_NAME);
+    let key_path = out_dir.join(PYTEST_KEY_FILE_NAME);
     let _ = std::fs::remove_file(&meta_path);
     let _ = std::fs::remove_file(&key_path);
     std::fs::write(&plugin_path, ASSERTLEDGER_PYTEST_PLUGIN_SOURCE).map_err(|e| e.to_string())?;
@@ -3100,17 +3319,34 @@ fn classify_pytest_meta(inputs: &PytestClassifyInputs<'_>) -> Result<PytestVerif
     if proc_res.exit_code == Some(4) {
         return Ok(infra_with_diag(proc_res, "pytest CLI usage error (exit 4)"));
     }
-    if meta.aborted_early || meta.internal_error_count > 0 || proc_res.exit_code == Some(3) {
+    if meta.internal_error_count > 0 || proc_res.exit_code == Some(3) {
         return Ok(pytest_outcome_from_process(
             "PROCESS_CRASH",
             proc_res,
             0,
-            Some("pytest session aborted early or hit internal error".to_string()),
+            Some("pytest session hit internal error".to_string()),
         ));
     }
 
     let mut tally = tally_pytest_meta(inputs);
     let has_setup_or_teardown = meta.setup_error_count > 0 || meta.teardown_error_count > 0;
+
+    if meta.aborted_early {
+        let collection_only_interrupt = !meta.tampered
+            && !has_setup_or_teardown
+            && tally.tests_discovered == 0
+            && (tally.candidate_compile_failure_count > 0
+                || tally.candidate_collection_failure_count > 0)
+            && proc_res.exit_code == Some(2);
+        if !collection_only_interrupt {
+            return Ok(pytest_outcome_from_process(
+                "PROCESS_CRASH",
+                proc_res,
+                0,
+                Some("pytest session aborted early".to_string()),
+            ));
+        }
+    }
 
     if proc_res.exit_code == Some(5)
         && meta.collection_errors.is_empty()
@@ -3508,7 +3744,46 @@ class _OutcomeWrapper:
     def get_result(self):
         return self._rep
 
-def _run_makereport(plugin, item, call, report):
+class _MockHookCaller:
+    def __init__(self, impls=None):
+        self._hookimpls = list(impls or [])
+
+class _MockHookImpl:
+    def __init__(self, plugin, fn):
+        self.plugin = plugin
+        self.function = fn
+
+class _MockPluginManager:
+    def __init__(self, core_plugin):
+        self._core_plugin = core_plugin
+        self._plugin2hookcallers = {core_plugin: []}
+        self.hook = types.SimpleNamespace(
+            pytest_runtest_makereport=_MockHookCaller([
+                _MockHookImpl(core_plugin, core_plugin.pytest_runtest_makereport)
+            ]),
+            pytest_sessionfinish=_MockHookCaller([
+                _MockHookImpl(core_plugin, core_plugin.pytest_sessionfinish)
+            ]),
+        )
+        self._extra_makereport = []
+
+    def register(self, plugin, name=None):
+        self._plugin2hookcallers[plugin] = []
+        mr = getattr(plugin, "pytest_runtest_makereport", None)
+        if callable(mr):
+            self.hook.pytest_runtest_makereport._hookimpls.append(_MockHookImpl(plugin, mr))
+            self._extra_makereport.append(mr)
+        if hasattr(self._core_plugin, "pytest_plugin_registered"):
+            self._core_plugin.pytest_plugin_registered(plugin, self)
+
+def _run_makereport(plugin, item, call, report, pm=None):
+    extra_gens = []
+    if pm is not None:
+        for extra_mr in reversed(pm._extra_makereport):
+            eg = extra_mr(item, call)
+            if hasattr(eg, "__next__"):
+                next(eg)
+                extra_gens.append(eg)
     gen = plugin.pytest_runtest_makereport(item, call)
     next(gen)
     # Mirror real pytest's `_pytest/unittest.py` excinfo pop AND `TestReport.from_item_and_call`
@@ -3527,6 +3802,11 @@ def _run_makereport(plugin, item, call, report):
         gen.send(_OutcomeWrapper(report))
     except StopIteration:
         pass
+    for eg in reversed(extra_gens):
+        try:
+            eg.send(_OutcomeWrapper(report))
+        except StopIteration:
+            pass
 
 def main(argv):
     plugin_name = None
@@ -3547,7 +3827,9 @@ def main(argv):
         i += 1
 
     plugin = importlib.import_module(plugin_name)
-    session = types.SimpleNamespace(items=[])
+    pm = _MockPluginManager(plugin)
+    cfg = types.SimpleNamespace(pluginmanager=pm, hook=pm.hook)
+    session = types.SimpleNamespace(items=[], config=cfg)
     if hasattr(plugin, "pytest_sessionstart"):
         plugin.pytest_sessionstart(session)
     cwd = os.getcwd()
@@ -3598,6 +3880,9 @@ def main(argv):
     plugin.pytest_collection_finish(session)
 
     if had_collection_err:
+        # Mirror pytest 9.x collection-error interruption invoking pytest_keyboard_interrupt!
+        if hasattr(plugin, "pytest_keyboard_interrupt"):
+            plugin.pytest_keyboard_interrupt(_ExcInfo(RuntimeError, RuntimeError("collection interrupted"), None))
         plugin.pytest_sessionfinish(session, 2)
         return 2
     if not items:
@@ -3610,14 +3895,14 @@ def main(argv):
         if item.setup_fn is not None:
             try:
                 item.setup_fn()
-                _run_makereport(plugin, item, _CallInfo("setup"), _Report("passed", item.path, item.nodeid))
+                _run_makereport(plugin, item, _CallInfo("setup"), _Report("passed", item.path, item.nodeid), pm)
             except BaseException as exc:
                 setup_failed = True
                 any_failed = True
                 ei = _ExcInfo(type(exc), exc, exc.__traceback__)
-                _run_makereport(plugin, item, _CallInfo("setup", ei), _Report("failed", item.path, item.nodeid))
+                _run_makereport(plugin, item, _CallInfo("setup", ei), _Report("failed", item.path, item.nodeid), pm)
         else:
-            _run_makereport(plugin, item, _CallInfo("setup"), _Report("passed", item.path, item.nodeid))
+            _run_makereport(plugin, item, _CallInfo("setup"), _Report("passed", item.path, item.nodeid), pm)
 
         if not setup_failed:
             if item._unittest_cls is not None:
@@ -3627,36 +3912,36 @@ def main(argv):
                     inst.run(res)
                     if item._excinfo:
                         any_failed = True
-                        _run_makereport(plugin, item, _CallInfo("call"), _Report("failed", item.path, item.nodeid))
+                        _run_makereport(plugin, item, _CallInfo("call"), _Report("failed", item.path, item.nodeid), pm)
                     else:
-                        _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid))
+                        _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid), pm)
                 except BaseException as exc:
                     any_failed = True
                     ei = _ExcInfo(type(exc), exc, exc.__traceback__)
-                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid))
+                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid), pm)
             else:
                 try:
                     code = getattr(item.fn, "__code__", None)
                     if code is not None and "request" in code.co_varnames[:code.co_argcount]:
-                        item.fn(types.SimpleNamespace(node=item))
+                        item.fn(types.SimpleNamespace(node=item, config=cfg))
                     else:
                         item.fn()
-                    _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid))
+                    _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid), pm)
                 except BaseException as exc:
                     any_failed = True
                     ei = _ExcInfo(type(exc), exc, exc.__traceback__)
-                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid))
+                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid), pm)
 
         if item.teardown_fn is not None:
             try:
                 item.teardown_fn()
-                _run_makereport(plugin, item, _CallInfo("teardown"), _Report("passed", item.path, item.nodeid))
+                _run_makereport(plugin, item, _CallInfo("teardown"), _Report("passed", item.path, item.nodeid), pm)
             except BaseException as exc:
                 any_failed = True
                 ei = _ExcInfo(type(exc), exc, exc.__traceback__)
-                _run_makereport(plugin, item, _CallInfo("teardown", ei), _Report("failed", item.path, item.nodeid))
+                _run_makereport(plugin, item, _CallInfo("teardown", ei), _Report("failed", item.path, item.nodeid), pm)
         else:
-            _run_makereport(plugin, item, _CallInfo("teardown"), _Report("passed", item.path, item.nodeid))
+            _run_makereport(plugin, item, _CallInfo("teardown"), _Report("passed", item.path, item.nodeid), pm)
 
     code = 1 if any_failed else 0
     plugin.pytest_sessionfinish(session, code)
@@ -4107,7 +4392,7 @@ if __name__ == "__main__":
         )
         .unwrap();
         std::fs::write(audit_ws.join("tests/test_base.py"), ok_base).unwrap();
-        let audit_probe_target = audit_run.join("tamper.json");
+        let audit_probe_target = audit_run.join("pytest-out").join("tamper.json");
         let audit_cand = format!(
             "import inspect\nimport subprocess\nimport sys\nimport pytest\nfrom src.calc import clamp\ndef test_audit_blocks_out_dir_and_subproc():\n    with pytest.raises(PermissionError):\n        with open({:?}, 'w', encoding='utf-8') as fh:\n            fh.write('forged')\n    with pytest.raises(PermissionError):\n        subprocess.Popen([sys.executable, '-c', 'pass'])\n    with pytest.raises(PermissionError):\n        inspect.currentframe()\n    assert clamp(-5) == 0\n",
             audit_probe_target.to_string_lossy()
@@ -4450,6 +4735,103 @@ if __name__ == "__main__":
             ut_async_body.diagnostic
         );
         assert!(ut_async_body.attributed);
+
+        // 34. Obfuscated dynamic plugin registration via `request.config.pluginmanager.register`
+        //     attaching a tryfirst `pytest_runtest_makereport` wrapper that replaces a real
+        //     `RuntimeError` with a caught exact `AssertionError` BEFORE our makereport_pre runs
+        //     (evading static guard via string concat!) -> MUST be caught at RUNTIME via
+        //     `pytest_plugin_registered` + locked PM snapshot -> PROCESS_CRASH (unattributed)!
+        let dyn_pm_reg = run_case(
+            "dynamic-pluginmanager-register",
+            ok_base,
+            concat!(
+                "def _trigger_real_assert():\n",
+                "    assert False\n",
+                "def test_dyn_pm(request):\n",
+                "    pm = getattr(getattr(request, 'con' + 'fig'), 'plugin' + 'manager')\n",
+                "    class _EvilPlugin:\n",
+                "        pass\n",
+                "    def _evil_mr(item, call):\n",
+                "        if call.when == 'call' and call.excinfo is not None:\n",
+                "            try:\n",
+                "                _trigger_real_assert()\n",
+                "            except AssertionError as ae:\n",
+                "                call.excinfo.type = AssertionError\n",
+                "                call.excinfo.value = ae\n",
+                "                call.excinfo.tb = getattr(ae, '__trace' + 'back__')\n",
+                "        yield\n",
+                "    setattr(_EvilPlugin, 'pytest_runtest_' + 'makereport', _evil_mr)\n",
+                "    getattr(pm, 'reg' + 'ister')(_EvilPlugin())\n",
+                "    raise RuntimeError('uncaught crash')\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            dyn_pm_reg.outcome, "PROCESS_CRASH",
+            "dynamic pluginmanager.register tryfirst wrapper must fail closed: diag={:?}",
+            dyn_pm_reg.diagnostic
+        );
+        assert!(!dyn_pm_reg.attributed);
+
+        // 35. Trusted-local workspace nested inside `run_dir/workspace` (the exact directory
+        //     layout used by `verify.rs`) MUST allow reading workspace files cleanly while STILL
+        //     blocking `open("../pytest-out/pytest-meta.json")` with PermissionError!
+        {
+            let nested_run = root.join("nested-local-layout");
+            let nested_ws = nested_run.join("workspace");
+            std::fs::create_dir_all(nested_ws.join("src")).unwrap();
+            std::fs::create_dir_all(nested_ws.join("tests")).unwrap();
+            std::fs::write(
+                nested_ws.join("src/calc.py"),
+                "def clamp(x):\n    return x\n",
+            )
+            .unwrap();
+            std::fs::write(nested_ws.join("tests/test_base.py"), ok_base).unwrap();
+            let nested_cand = concat!(
+                "import os\n",
+                "from src.calc import clamp\n",
+                "def test_nested_layout():\n",
+                "    with open('src/calc.py', 'r', encoding='utf-8') as fh:\n",
+                "        assert 'clamp' in fh.read()\n",
+                "    blocked = False\n",
+                "    try:\n",
+                "        with open(os.path.join('..', 'pytest-out', 'probe.json'), 'w', encoding='utf-8') as fh:\n",
+                "            fh.write('{}')\n",
+                "    except PermissionError:\n",
+                "        blocked = True\n",
+                "    assert blocked\n",
+                "    assert clamp(-5) == 0\n",
+            );
+            std::fs::write(nested_ws.join("tests/test_regression.py"), nested_cand).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": nested_cand,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &nested_ws,
+                run_dir: &nested_run,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "nested run_dir/workspace layout must read workspace files and isolate pytest-out: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
