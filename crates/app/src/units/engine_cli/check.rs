@@ -90,11 +90,15 @@ pub(super) fn is_supported_check_test_extension(test_path: &str) -> bool {
         || norm.ends_with(".mts")
         || norm.ends_with(".cts")
         || norm.ends_with(".rs")
+        || norm.ends_with(".py")
 }
 
 pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &'static str {
     if test_path.trim().ends_with(".rs") {
         return "cargo-test";
+    }
+    if test_path.trim().ends_with(".py") {
+        return "pytest";
     }
     let full_test = repository.join(test_path);
     if let Ok(text) = fs::read_to_string(&full_test)
@@ -126,6 +130,7 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
             "jest" => "jest",
             "bun-test" => "bun-test",
             "cargo-test" => "cargo-test",
+            "pytest" => "pytest",
             _ => "node-test",
         };
     }
@@ -154,8 +159,8 @@ pub(super) fn emit_check_error(
         .unwrap_or(message);
     let (explanation, next_action) = match cleaned {
         "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED" => (
-            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts, .rs.",
-            "Pass a supported JS/TS/Rust test file or run a full verification campaign with 'assertledger verify --json'.",
+            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts, .rs, .py.",
+            "Pass a supported JS/TS/Rust/Python test file or run a full verification campaign with 'assertledger verify --json'.",
         ),
         other if other.starts_with("GIT_REGRESSION_TEST_AMBIGUOUS") => (
             "Multiple regression test files changed between --before and --after; AssertLedger refuses to guess silently.",
@@ -445,6 +450,10 @@ fn walk_fallback_regression_tests(
                     | ".testforge"
                     | "dist"
                     | "build"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".pytest_cache"
             ) {
                 continue;
             }

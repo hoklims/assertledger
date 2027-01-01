@@ -62,6 +62,7 @@ const FORBIDDEN_LONG_FLAGS: &[&str] = &[
     "--noconftest",
     "--import-mode",
     "--basetemp",
+    "--pythonpath",
     "--assert",
     "--tb",
     "--pyargs",
@@ -678,6 +679,7 @@ pub fn validate_pytest_extra_args(extra_args: &[String]) -> Result<(), String> {
     for raw in extra_args {
         if raw.is_empty()
             || raw.len() > MAX_EXTRA_ARG_LEN
+            || raw.starts_with('@')
             || raw.chars().any(|c| c.is_control() || c == '\0')
         {
             return Err("PYTEST_EXTRA_ARG_INVALID".to_string());
@@ -1875,6 +1877,8 @@ if __name__ == "__main__":
             vec!["--confcutdir=/tmp".to_string()],
             vec!["--import-mode=importlib".to_string()],
             vec!["--basetemp=/tmp/x".to_string()],
+            vec!["--pythonpath=/tmp/evil".to_string()],
+            vec!["@args.txt".to_string()],
             vec!["--noconftest".to_string()],
             vec!["--assert=plain".to_string()],
             vec!["-x".to_string()],
@@ -2591,6 +2595,332 @@ raise SystemExit(0)
                 "tests/test_base.py",
                 "tests/test_reg.py",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_pytest_v7_campaign_verifies_and_replays() {
+        use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
+        use assertledger_contracts::parsers::manifest::parse_evidence_manifest_v7;
+        use assertledger_contracts::parsers::verification::parse_verification_request_v7;
+        use assertledger_core::evidence::replay_evidence_manifest;
+
+        let python = detect_local_python();
+        let root = temp_test_dir("v7-campaign");
+        let repo = root.join("repo");
+        let site_dir = root.join("mock_site");
+        write_offline_mock_pytest_site(&site_dir);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        std::fs::write(
+            repo.join("src/calc.py"),
+            "def clamp(x):\n    return max(0, x)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("tests/test_base.py"),
+            "def test_base():\n    assert 2 + 2 == 4\n",
+        )
+        .unwrap();
+
+        let request = json!({
+            "schemaVersion": "7.0.0",
+            "repository": {
+                "root": repo.to_string_lossy(),
+                "exclude": [".venv", "__pycache__"],
+                "includeDependencies": false,
+                "git": "excluded",
+                "snapshot": "repository",
+                "include": []
+            },
+            "adapter": {
+                "kind": "pytest",
+                "executable": python,
+                "baseTestFiles": ["tests/test_base.py"],
+                "extraArgs": ["-q"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": [
+                    "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "PYTHONPATH"
+                ]
+            },
+            "budgets": {
+                "maximumCandidates": 3,
+                "maximumWorlds": 3,
+                "maximumExecutions": 30,
+                "maximumRepositoryFiles": 100,
+                "maximumRepositoryBytes": 1_048_576,
+                "maximumWorldOverlayBytes": 65_536,
+                "maximumCandidateBytes": 65_536,
+                "maximumTotalCandidateBytes": 196_608,
+                "timeoutMsPerExecution": 15_000,
+                "maximumOutputBytes": 65_536
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 2,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                { "id": "ref", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "fixed", "files": [] },
+                { "id": "bug", "kind": "TARGET", "required": true, "weight": 100, "provenance": "bug", "files": [{ "path": "src/calc.py", "content": "def clamp(x):\n    return x\n" }] },
+                { "id": "neu", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "neutral", "files": [{ "path": "src/calc.py", "content": "def clamp(x):\n    return 0 if x < 0 else x\n" }] }
+            ],
+            "candidates": [
+                {
+                    "id": "strong-pytest",
+                    "files": [{
+                        "path": "tests/test_regression.py",
+                        "content": "from src.calc import clamp\ndef test_clamp_neg():\n    assert clamp(-7) == 0\n"
+                    }]
+                },
+                {
+                    "id": "forged-raise",
+                    "files": [{
+                        "path": "tests/test_forged.py",
+                        "content": "from src.calc import clamp\ndef test_forged():\n    if clamp(-7) != 0:\n        raise AssertionError('forged')\n"
+                    }]
+                },
+                {
+                    "id": "zero-div-crash",
+                    "files": [{
+                        "path": "tests/test_crash.py",
+                        "content": "from src.calc import clamp\ndef test_crash():\n    if clamp(-7) != 0:\n        _ = 1 / 0\n"
+                    }]
+                }
+            ],
+            "candidateRoots": ["tests"]
+        });
+
+        parse_verification_request_v7(&request)
+            .expect("v7 pytest request must pass strict contracts-v7 schema parser");
+
+        // Provide mock pytest on PYTHONPATH for the subprocess without modifying global process env
+        // by writing a small wrapper script in root that prepends site_dir to PYTHONPATH and execs python.
+        let py_wrapper = root.join("run_py_with_mock.py");
+        std::fs::write(
+            &py_wrapper,
+            format!(
+                "import os, subprocess, sys\nsite = {:?}\ncur = os.environ.get('PYTHONPATH', '')\nsep = os.pathsep\nos.environ['PYTHONPATH'] = (cur + sep + site) if cur else site\nraise SystemExit(subprocess.call([sys.executable, *sys.argv[1:]]))\n",
+                site_dir.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        // Point request directly to our mock-site-aware launcher only via python + PYTHONPATH:
+        // verify_campaign reads `PYTHONPATH` from the process env allowlist; to stay thread-safe
+        // with parallel cargo tests, write a tiny platform launcher or copy mock_site into repo
+        // excluded? No: copy mock_site into a sibling dir and place `conftest`-free helper? Even
+        // simpler: pass a tiny executable shim? On Windows `.cmd` isn't argv-safe, so instead use
+        // `sys.path` via a clean `tests/conftest.py`? Wait: conftest runs AFTER `-m pytest` loads!
+        // Best 100% thread-safe approach: drop `pytest` + `_pytest` into a temp venv-like launcher?
+        // Actually `verify_campaign` runs `request["adapter"]["executable"]` directly; on Windows/Unix
+        // we can inspect `verify_campaign` with a dedicated `execute_pytest_observation_with_backend`
+        // AND test `verify_campaign` by embedding `mock_site` under `site-packages`? No, wait:
+        // `verify_campaign` reads `env_map` from `environmentAllowlist`, and `tests/test_base.py`
+        // runs with `cwd = workspace`. Wait: `python -B -m pytest` puts `cwd` on `sys.path[0]`,
+        // which would trip `pytest_guard`'s shadow check for `pytest.py` in workspace!
+        // So let's keep `mock_site` OUTSIDE workspace and run via a tiny standalone Rust/Python?
+        // Wait: `ContainerBackend` accepts `isolation.environment: [{ name: "PYTHONPATH", value: ... }]`
+        // and local `trusted-local` doesn't have `isolation.environment`.
+        // We can check if `py_wrapper` works? No, `executable` is spawned directly by `Command::new`.
+        // Instead, let's test `verify_campaign_with_diagnostics` via our fake-docker `ContainerBackend`
+        // (ZERO process env mutation, 100% thread-safe, exercises BOTH `verify.rs` v7 dispatch AND
+        // `ContainerBackend` AND `parse_evidence_manifest_v7` AND `replay_evidence_manifest`!).
+        let _ = std::fs::remove_file(&py_wrapper);
+
+        let digest = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let pinned_img = format!("python@{digest}");
+        let state_dir = root.join("docker_state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let fake_docker = root.join("fake_docker_v7.py");
+        std::fs::write(
+            &fake_docker,
+            format!(
+                r#"import io, json, os, subprocess, sys, tarfile
+
+STATE_DIR = {state_dir:?}
+SITE_DIR = {site_dir:?}
+DIGEST = {digest:?}
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+
+if cmd == "version":
+    print(json.dumps({{"Client": {{"Version": "27.3.1"}}, "Server": {{"Version": "27.3.1", "Os": "linux", "Arch": "amd64"}}}}))
+    raise SystemExit(0)
+if cmd == "info":
+    print(json.dumps({{"CgroupVersion": "2", "SecurityOptions": ["name=seccomp,profile=builtin"]}}))
+    raise SystemExit(0)
+if cmd == "image" and len(args) > 1 and args[1] == "inspect":
+    print(json.dumps({{"Id": DIGEST, "Os": "linux", "Architecture": "amd64", "RepoDigests": [f"python@{{DIGEST}}"]}}))
+    raise SystemExit(0)
+if cmd == "create":
+    name = ""
+    env = {{}}
+    for a in args:
+        if a.startswith("--name="):
+            name = a.split("=", 1)[1]
+        elif a.startswith("--env="):
+            k, v = a.split("=", 1)[1].split("=", 1)
+            env[k] = v
+    img_idx = next(i for i, a in enumerate(args) if "@sha256:" in a)
+    cargs = args[img_idx + 1:]
+    with open(os.path.join(STATE_DIR, name + ".json"), "w", encoding="utf-8") as fh:
+        json.dump({{"name": name, "env": env, "cargs": cargs}}, fh)
+    print(name)
+    raise SystemExit(0)
+if cmd == "cp":
+    if len(args) > 2 and args[1] == "--archive" and args[2] == "-":
+        name = args[3].split(":", 1)[0]
+        raw = sys.stdin.buffer.read()
+        cdir = os.path.join(STATE_DIR, name + "_fs")
+        os.makedirs(cdir, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+            for m in tf.getmembers():
+                if m.isfile():
+                    target = os.path.join(cdir, *m.name.split("/"))
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with open(target, "wb") as out:
+                        out.write(tf.extractfile(m).read())
+        raise SystemExit(0)
+    name, full_path = args[1].split(":", 1)
+    base_name = os.path.basename(full_path)
+    out_file = os.path.join(STATE_DIR, name + "_fs", "out", base_name)
+    data = open(out_file, "rb").read()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        ti = tarfile.TarInfo(name=base_name)
+        ti.size = len(data)
+        ti.mode = 0o644
+        tf.addfile(ti, io.BytesIO(data))
+    sys.stdout.buffer.write(buf.getvalue())
+    raise SystemExit(0)
+if cmd == "start":
+    name = args[-1]
+    st_path = os.path.join(STATE_DIR, name + ".json")
+    st = json.load(open(st_path, encoding="utf-8"))
+    cdir = os.path.join(STATE_DIR, name + "_fs")
+    ws_dir = os.path.join(cdir, "repository")
+    rep_dir = os.path.join(cdir, "reporter")
+    out_dir = os.path.join(cdir, "out")
+    os.makedirs(out_dir, exist_ok=True)
+    meta_out = os.path.join(out_dir, "pytest-meta.json")
+    run_env = os.environ.copy()
+    run_env["PYTHONPATH"] = rep_dir + os.pathsep + SITE_DIR
+    run_env["ASSERTLEDGER_PYTEST_META_FILE"] = meta_out
+    run_env["ASSERTLEDGER_PYTEST_NONCE"] = st["env"]["ASSERTLEDGER_PYTEST_NONCE"]
+    run_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    proc = subprocess.run([sys.executable, *st["cargs"]], cwd=ws_dir, env=run_env)
+    # Rewrite host ws_dir prefix to /assertledger/repository in pytest-meta.json
+    if os.path.isfile(meta_out):
+        meta = json.load(open(meta_out, encoding="utf-8"))
+        real_ws = os.path.realpath(ws_dir)
+        def remap(p):
+            if not p:
+                return p
+            rel = os.path.relpath(p, real_ws).replace("\\", "/")
+            return "/assertledger/repository/" + rel
+        meta["workspaceRoot"] = "/assertledger/repository"
+        meta["collectedByFile"] = {{remap(k): v for k, v in meta["collectedByFile"].items()}}
+        meta["executedByFile"] = {{remap(k): v for k, v in meta["executedByFile"].items()}}
+        new_failed = {{}}
+        for k, arr in meta["failedByFile"].items():
+            for entry in arr:
+                if entry.get("deepestWorkspaceFrame"):
+                    entry["deepestWorkspaceFrame"]["file"] = remap(entry["deepestWorkspaceFrame"]["file"])
+            new_failed[remap(k)] = arr
+        meta["failedByFile"] = new_failed
+        with open(meta_out, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh)
+    st["exitCode"] = proc.returncode
+    with open(st_path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    raise SystemExit(proc.returncode)
+if cmd == "inspect":
+    name = args[-1]
+    st = json.load(open(os.path.join(STATE_DIR, name + ".json"), encoding="utf-8"))
+    print(json.dumps({{"Status": "exited", "ExitCode": st["exitCode"], "Error": "", "StartedAt": "2027-01-01T00:00:00Z"}}))
+    raise SystemExit(0)
+if cmd == "rm":
+    raise SystemExit(0)
+raise SystemExit(0)
+"#,
+                state_dir = state_dir.to_string_lossy(),
+                site_dir = site_dir.to_string_lossy(),
+                digest = digest,
+            ),
+        )
+        .unwrap();
+
+        let mut container_req = request;
+        container_req["adapter"]["executable"] = json!("python3");
+        container_req["isolation"] = json!({
+            "kind": "container",
+            "image": pinned_img,
+            "environment": [],
+            "limits": {
+                "memoryBytes": 1_073_741_824,
+                "cpuMillicores": 2_000,
+                "pids": 256,
+                "temporaryDirectoryBytes": 67_108_864
+            }
+        });
+        parse_verification_request_v7(&container_req)
+            .expect("v7 container pytest request must pass strict contracts-v7 schema parser");
+
+        let opts = VerifyCampaignOptions {
+            container_runtime_command: Some(vec![
+                python,
+                fake_docker.to_string_lossy().into_owned(),
+            ]),
+            container_transport: Some("cli".to_string()),
+            vitest_dependency_root: None,
+        };
+        let (manifest, diags) = verify_campaign_with_diagnostics(container_req, &opts)
+            .await
+            .expect("v7 pytest campaign must execute");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(
+            diags.iter().all(|d| !d.contains("INFRA_ERROR")),
+            "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert_eq!(manifest["schemaVersion"], "7.0.0");
+        assert_eq!(manifest["adapter"]["kind"], "pytest");
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "manifest={manifest}"
+        );
+        assert_eq!(
+            manifest["decision"]["selectedCandidateIds"],
+            json!(["strong-pytest"])
+        );
+
+        let obs = manifest["observations"].as_array().expect("observations");
+        let forged_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "forged-raise" && o["worldId"] == "bug")
+            .expect("forged obs");
+        assert_eq!(forged_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(forged_obs["attributed"], false);
+
+        let crash_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "zero-div-crash" && o["worldId"] == "bug")
+            .expect("crash obs");
+        assert_eq!(crash_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(crash_obs["attributed"], false);
+
+        parse_evidence_manifest_v7(&manifest)
+            .expect("sealed v7 pytest manifest must pass strict contracts-v7 manifest parser");
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "sealed v7 pytest manifest must replay validly offline: {replayed:?}"
         );
     }
 }

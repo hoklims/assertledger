@@ -27,11 +27,11 @@ Execution mode (choose one):
 
 Additional options:
   --test <path>                  Regression test file (repeatable; auto-detected if 1 changed, or multiple with --changed;
-                                 supports JS/TS test files, Rust tests/*.rs, and inline Rust #[cfg(test)] in src/*.rs)
+                                 supports JS/TS test files, Rust tests/*.rs, inline Rust #[cfg(test)] in src/*.rs, and Python pytest .py files)
   --before <git-ref>             Buggy commit ref (defaults to HEAD~1; conflicts with --base)
   --after <git-ref>              Fixed commit ref (defaults to HEAD)
   --base-test <path>             Optional baseline test file (auto-detected if omitted, repeatable)
-  --timeout-ms <ms>              Per-execution timeout in ms (1000..600000; default 120000 for Cargo, 30000 for Vitest/Jest)
+  --timeout-ms <ms>              Per-execution timeout in ms (1000..600000; default 120000 for Cargo, 30000 for Vitest/Jest/pytest)
   --out <relative-dir>           Directory inside the repo to save proof artifacts
   --overwrite                    Replace a previous AssertLedger output directory safely
   --brief | --json               Compact summary or machine-readable JSON output
@@ -120,7 +120,7 @@ Options:
   -h, --help                     Show this help message
 
 Adapters:
-  Official: node-test, bun-test, cargo-test, vitest, jest
+  Official: node-test, bun-test, cargo-test, vitest, jest, pytest
   Custom:   testforge-command (protocolVersion \"1.0.0\")
 
 cargo-test notes:

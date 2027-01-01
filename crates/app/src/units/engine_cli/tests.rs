@@ -1235,7 +1235,7 @@ fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_exclud
         "plan={plan}"
     );
 
-    // 4. Unsupported extension (.py) fails early EVEN on --dry-run, with structured JSON when --json is passed!
+    // 4. Unsupported extension (.rb) fails early EVEN on --dry-run, with structured JSON when --json is passed!
     let mut bad_out = Vec::new();
     let mut bad_err = Vec::new();
     let bad_code = handle_command(
@@ -1248,7 +1248,7 @@ fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_exclud
             "--neutral-reason",
             "refactor",
             "--test",
-            "tests/foo.py",
+            "tests/foo.rb",
             "--dry-run",
             "--json",
         ]),
@@ -1265,6 +1265,35 @@ fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_exclud
         Some("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED")
     );
     assert!(bad_json["nextAction"].as_str().is_some());
+
+    // 5. Mixing a Python (.py) regression test with JS/TS repo base tests fails closed with adapter mismatch.
+    let mut mix_out = Vec::new();
+    let mut mix_err = Vec::new();
+    let mix_code = handle_command(
+        "check",
+        &s_args(&[
+            "check",
+            &repo.to_string_lossy(),
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "refactor",
+            "--test",
+            "tests/foo.py",
+            "--dry-run",
+            "--json",
+        ]),
+        &repo,
+        &mut stdin,
+        &mut mix_out,
+        &mut mix_err,
+    );
+    assert_eq!(mix_code, Some(ExitCode::from(4)));
+    let mix_json: Value = serde_json::from_slice(&mix_out).expect("structured mismatch JSON");
+    assert_eq!(
+        mix_json["reasonCode"].as_str(),
+        Some("GIT_REGRESSION_TEST_ADAPTER_MISMATCH")
+    );
 
     let _ = fs::remove_dir_all(&repo);
 }

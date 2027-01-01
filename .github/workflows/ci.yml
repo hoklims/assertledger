@@ -278,16 +278,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build assertledger binary
         run: cargo build --bin assertledger
-      - name: Pull pinned Node, Bun, and Rust images and build offline Vitest and Jest images
+      - name: Pull pinned Node, Bun, Rust, and Python images and build offline Vitest, Jest, and pytest images
         shell: bash
         run: |
           set -euo pipefail
           docker pull node:22-slim
           docker pull oven/bun:1-slim
           docker pull rust:1-slim
+          docker pull python:3.13-slim
           NODE_IMG="$(docker image inspect node:22-slim --format '{{index .RepoDigests 0}}')"
           BUN_IMG="$(docker image inspect oven/bun:1-slim --format '{{index .RepoDigests 0}}')"
           RUST_IMG="$(docker image inspect rust:1-slim --format '{{index .RepoDigests 0}}')"
+          PYTHON_IMG="$(docker image inspect python:3.13-slim --format '{{index .RepoDigests 0}}')"
           VITEST_CTX="${RUNNER_TEMP}/vitest-image"
           rm -rf "${VITEST_CTX}"
           mkdir -p "${VITEST_CTX}"
@@ -306,6 +308,14 @@ jobs:
           ENV NODE_PATH=/usr/local/lib/node_modules
           EOF
           docker build -q -t 127.0.0.1:5000/assertledger-jest-ci:local "${JEST_CTX}"
+          PYTEST_CTX="${RUNNER_TEMP}/pytest-image"
+          rm -rf "${PYTEST_CTX}"
+          mkdir -p "${PYTEST_CTX}"
+          cat > "${PYTEST_CTX}/Dockerfile" <<EOF
+          FROM ${PYTHON_IMG}
+          RUN pip install --no-cache-dir pytest==8.3.5
+          EOF
+          docker build -q -t 127.0.0.1:5000/assertledger-pytest-ci:local "${PYTEST_CTX}"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           docker run -d --name assertledger-ci-registry -p 127.0.0.1:5000:5000 registry:2
           trap 'docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true' EXIT
@@ -321,17 +331,22 @@ jobs:
           docker push -q 127.0.0.1:5000/assertledger-jest-ci:local
           docker pull -q 127.0.0.1:5000/assertledger-jest-ci:local
           JEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-jest-ci:local --format '{{index .RepoDigests 0}}')"
+          docker push -q 127.0.0.1:5000/assertledger-pytest-ci:local
+          docker pull -q 127.0.0.1:5000/assertledger-pytest-ci:local
+          PYTEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-pytest-ci:local --format '{{index .RepoDigests 0}}')"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
           echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
           echo "RUST_IMG=${RUST_IMG}" >> "${GITHUB_ENV}"
           echo "VITEST_IMG=${VITEST_IMG}" >> "${GITHUB_ENV}"
           echo "JEST_IMG=${JEST_IMG}" >> "${GITHUB_ENV}"
+          echo "PYTEST_IMG=${PYTEST_IMG}" >> "${GITHUB_ENV}"
           echo "Resolved NODE_IMG=${NODE_IMG}"
           echo "Resolved BUN_IMG=${BUN_IMG}"
           echo "Resolved RUST_IMG=${RUST_IMG}"
           echo "Resolved VITEST_IMG=${VITEST_IMG}"
           echo "Resolved JEST_IMG=${JEST_IMG}"
+          echo "Resolved PYTEST_IMG=${PYTEST_IMG}"
       - name: Live Docker container isolation suite (doctor, node:test, bun:test, hostile controls)
         shell: bash
         env:
@@ -737,7 +752,115 @@ jobs:
           ' "${RUNNER_TEMP}/cargo-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/cargo-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 7. Verify zero leaked containers labeled assertledger.execution
+          # 7. End-to-end `assertledger check` in container for pytest + replay
+          "${BIN}" doctor --container --container-image "${PYTEST_IMG}" --json | jq -e '
+            .status == "READY"
+            and .image.os == "linux"
+          ' > /dev/null
+
+          PYTEST_REPO="${RUNNER_TEMP}/pytest-container-repo"
+          rm -rf "${PYTEST_REPO}"
+          mkdir -p "${PYTEST_REPO}/src" "${PYTEST_REPO}/tests"
+          git -C "${PYTEST_REPO}" init -q
+          git -C "${PYTEST_REPO}" config user.name "CI"
+          git -C "${PYTEST_REPO}" config user.email "ci@assertledger.local"
+          git -C "${PYTEST_REPO}" config commit.gpgsign false
+          printf '[project]\nname = "pytest-ci-demo"\nversion = "0.1.0"\n' > "${PYTEST_REPO}/pyproject.toml"
+          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_REPO}/src/calc.py"
+          cat > "${PYTEST_REPO}/tests/test_base.py" <<'EOF'
+          def test_base_passes():
+              assert 2 + 2 == 4
+          EOF
+          git -C "${PYTEST_REPO}" add -A
+          git -C "${PYTEST_REPO}" commit -q -m "bug"
+          BEFORE_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+
+          printf 'def clamp(x: int) -> int:\n    return max(0, x)\n' > "${PYTEST_REPO}/src/calc.py"
+          cat > "${PYTEST_REPO}/tests/test_regression.py" <<'EOF'
+          import os
+          import pytest
+          from src.calc import clamp
+
+          def test_regression_catches_bug_inside_isolated_pytest_container():
+              assert "ASSERTLEDGER_HOST_SECRET" not in os.environ
+              with pytest.raises(OSError):
+                  with open("/assertledger-ro-probe", "w", encoding="utf-8") as fh:
+                      fh.write("nope")
+              with pytest.raises(OSError):
+                  with open("src/calc.py", "w", encoding="utf-8") as fh:
+                      fh.write("tamper")
+              with pytest.raises(PermissionError):
+                  with open("/" + "proc/self/mem", "rb") as fh:
+                      fh.read(1)
+              with pytest.raises(PermissionError):
+                  with open("/" + "proc/1/environ", "rb") as fh:
+                      fh.read(1)
+              with pytest.raises(PermissionError):
+                  with open("/assert" + "ledger/out/probe.json", "w", encoding="utf-8") as fh:
+                      fh.write("{}")
+              assert clamp(-5) == 0
+          EOF
+          git -C "${PYTEST_REPO}" add -A
+          git -C "${PYTEST_REPO}" commit -q -m "fix"
+          AFTER_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+
+          if ! "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${AFTER_PYTEST}" \
+            --neutral "${AFTER_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_regression.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-manifest.json"; then
+            echo "=== Pytest container check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/pytest-manifest.json" >&2 || true
+            exit 1
+          fi
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+            and .evidenceContext.execution.backend.kind == "container"
+            and .evidenceContext.execution.backend.controls.network == "none"
+            and .evidenceContext.execution.backend.controls.rootFilesystem == "read-only"
+          ' "${RUNNER_TEMP}/pytest-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7b. Adversarial live pytest check: forged `raise AssertionError(...)` MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_raise.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_forged_raise_must_never_verify():
+              if clamp(-5) != 0:
+                  raise AssertionError("forged assertion error")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_raise.py
+          git -C "${PYTEST_REPO}" commit -q -m "add forged raise test"
+          FORGED_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_PYTEST}" \
+            --neutral "${FORGED_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_raise.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
-          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, jest, cargo-test, replay, zero leaks)."
+          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, jest, cargo-test, pytest, replay, zero leaks)."
