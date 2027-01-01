@@ -6,8 +6,10 @@ use crate::cargo_verify::{
     extract_manifest_dir_from_extra_args, precompute_cargo_workspace_facts,
 };
 use crate::container::{
-    ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
+    ContainerBackend, ContainerExecution, InMemoryWorkspace, InMemoryWorkspaceFile,
+    prepare_container_backend, run_container_execution,
 };
+use crate::docker_stdio::DockerStdioControl;
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use crate::vitest_verify::execute_vitest_observation_with_backend;
 use assertledger_core::evidence::{decide_evidence, seal_manifest_artifact};
@@ -24,12 +26,15 @@ use assertledger_engine::common::{
 };
 use assertledger_engine::container::{
     CONTAINER_ASSET_DIRECTORY, CONTAINER_OUT_DIR, CONTAINER_REPORTER_FILE, CONTAINER_RESULT_FILE,
-    ContainerAsset, ContainerIsolation, DEFAULT_CONTAINER_RUNTIME_COMMAND,
+    ContainerAsset, ContainerIsolation, ContainerUploadArchives, DEFAULT_CONTAINER_RUNTIME_COMMAND,
+    parse_container_transport,
 };
+use assertledger_engine::docker_stdio::ExpectedContainerIdentity;
 use assertledger_engine::engine::{effective_excludes, repository_inventory_digest, walk_files};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -40,6 +45,7 @@ use tokio::task::JoinSet;
 use url::Url;
 
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 64 * 1024;
+const CONTAINER_UPLOAD_ARCHIVE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_LOCAL_MAX_CONCURRENCY: usize = 4;
 const DEFAULT_CONTAINER_MAX_CONCURRENCY: usize = 2;
 const HARD_MAX_CONCURRENCY: usize = 16;
@@ -116,6 +122,74 @@ fn copy_repository_files(
         std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Loads all frozen snapshot files into memory once when total snapshot size is within
+/// `IN_MEMORY_SNAPSHOT_MAX_BYTES`, computing the exact `repository_inventory_digest` in one pass
+/// and rejecting any symlink/non-regular file introduced since inventory walk.
+fn load_frozen_in_memory_snapshot(
+    root: &Path,
+    files: &[String],
+    total_bytes: u64,
+) -> Result<Option<(String, Vec<InMemoryWorkspaceFile>)>, String> {
+    if total_bytes > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+        return Ok(None);
+    }
+    let mut hasher = Sha256::new();
+    let mut out = Vec::with_capacity(files.len());
+    let mut loaded: u64 = 0;
+    for rel in files {
+        let path = root.join(rel);
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta)
+            || !meta.file_type().is_file()
+        {
+            return Err(format!("UNSUPPORTED_REPOSITORY_SYMLINK: {rel}"));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        loaded = loaded.saturating_add(bytes.len() as u64);
+        if loaded > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+            return Ok(None);
+        }
+        hasher.update(format!("{rel}\0{}\0", bytes.len()).as_bytes());
+        hasher.update(&bytes);
+        out.push(InMemoryWorkspaceFile {
+            path: rel.clone(),
+            bytes,
+        });
+    }
+    let digest_bytes = hasher.finalize();
+    let mut digest = String::with_capacity(7 + 64);
+    digest.push_str("sha256:");
+    for b in digest_bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut digest, "{b:02x}");
+    }
+    Ok(Some((digest, out)))
+}
+
+fn build_in_memory_overlays(
+    world_files: &[Value],
+    cand_files: &[Value],
+) -> Result<Vec<InMemoryWorkspaceFile>, String> {
+    let mut merged: IndexMap<String, Vec<u8>> =
+        IndexMap::with_capacity(world_files.len() + cand_files.len());
+    for overlay in world_files.iter().chain(cand_files.iter()) {
+        let p = overlay
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "INVALID_OVERLAY_PATH".to_string())?;
+        let c = overlay
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "INVALID_OVERLAY_CONTENT".to_string())?;
+        let safe = normalize_relative_path(p)?;
+        merged.insert(safe, c.as_bytes().to_vec());
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(path, bytes)| InMemoryWorkspaceFile { path, bytes })
+        .collect())
 }
 
 /// Loads all frozen snapshot files into memory once when total snapshot size is within
@@ -754,6 +828,8 @@ struct IsolationContext {
     allowlist: Vec<String>,
     container_backend: Option<ContainerBackend>,
     container_runtime_cmd: Vec<String>,
+    container_transport_mode: String,
+    container_cwd: String,
 }
 
 struct CampaignConfig {
@@ -828,6 +904,8 @@ async fn resolve_isolation_context(
 
     let mut container_backend: Option<ContainerBackend> = None;
     let mut container_runtime_cmd: Vec<String> = Vec::new();
+    let mut container_transport_mode = "auto".to_string();
+    let mut container_cwd = String::new();
     let allowlist: Vec<String> = match iso_kind {
         "trusted-local" | "windows-native" => {
             if iso
@@ -842,6 +920,10 @@ async fn resolve_isolation_context(
         "container" => {
             let parsed_iso: ContainerIsolation = serde_json::from_value(Value::Object(iso.clone()))
                 .map_err(|_| "INVALID_CONTAINER_ISOLATION".to_string())?;
+            container_transport_mode = match &options.container_transport {
+                Some(raw) => parse_container_transport(&Value::String(raw.clone()))?,
+                None => "auto".to_string(),
+            };
             let cmd: Vec<String> = options
                 .container_runtime_command
                 .clone()
@@ -854,7 +936,7 @@ async fn resolve_isolation_context(
             let cwd = std::env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
-            let backend = prepare_container_backend(&cmd, parsed_iso, &cwd).await?;
+            let backend = Box::pin(prepare_container_backend(&cmd, parsed_iso, &cwd)).await?;
             let mut env_names: Vec<String> = backend
                 .record
                 .controls
@@ -865,6 +947,7 @@ async fn resolve_isolation_context(
             env_names.sort_by(|a, b| compare_ordinal(a, b));
             env_names.dedup();
             container_runtime_cmd = cmd;
+            container_cwd = cwd;
             container_backend = Some(backend);
             env_names
         }
@@ -876,6 +959,8 @@ async fn resolve_isolation_context(
         allowlist,
         container_backend,
         container_runtime_cmd,
+        container_transport_mode,
+        container_cwd,
     })
 }
 
@@ -1160,6 +1245,7 @@ fn build_run_specs(cfg: &CampaignConfig) -> Vec<RunSpec> {
             }
         }
     }
+    run_specs.sort_by_key(|spec| (spec.attempt, spec.slot_index));
     run_specs
 }
 
@@ -1305,23 +1391,100 @@ async fn setup_cargo_cache_resources(
     }
 }
 
+struct CampaignSnapshotContext {
+    dir: PathBuf,
+    buffers: Option<Arc<SnapshotBuffers>>,
+    in_memory_base_files: Option<Arc<Vec<InMemoryWorkspaceFile>>>,
+    inventory_files: Vec<String>,
+    repo_digest: String,
+}
+
+fn prepare_run_container_backend(
+    base_backend: Option<&ContainerBackend>,
+    repo_digest: &str,
+    in_memory_base_files: Option<&Arc<Vec<InMemoryWorkspaceFile>>>,
+    world_files: &[Value],
+    cand_files: &[Value],
+) -> Result<Option<ContainerBackend>, String> {
+    let Some(base_backend) = base_backend else {
+        return Ok(None);
+    };
+    let ws_id = sha256_canonical(&json!({
+        "repo": repo_digest,
+        "world": world_files,
+        "candidate": cand_files,
+    }))?;
+    let mut cloned = base_backend.clone();
+    cloned.workspace_identity = Some(ws_id);
+    if let Some(base_files) = in_memory_base_files {
+        let overlays = build_in_memory_overlays(world_files, cand_files)?;
+        cloned.in_memory_workspace = Some(InMemoryWorkspace {
+            base_files: Arc::clone(base_files),
+            overlays,
+        });
+    }
+    Ok(Some(cloned))
+}
+
+async fn setup_container_stdio_control(
+    backend: &mut ContainerBackend,
+    transport_mode: &str,
+    cwd: &str,
+    concurrency: usize,
+) -> Result<Option<Arc<DockerStdioControl>>, String> {
+    backend.upload_archives = Some(Arc::new(tokio::sync::Mutex::new(
+        ContainerUploadArchives::new(CONTAINER_UPLOAD_ARCHIVE_BUDGET_BYTES),
+    )));
+    if transport_mode == "cli" {
+        return Ok(None);
+    }
+    let expected = ExpectedContainerIdentity {
+        image_reference: backend.record.image.reference.clone(),
+        image_id: backend.record.image.id.clone(),
+        image_os: backend.record.image.os.clone(),
+        image_architecture: backend.record.image.architecture.clone(),
+        server_version: backend.record.runtime.server_version.clone(),
+        server_os: backend.record.runtime.server_os.clone(),
+        server_architecture: backend.record.runtime.server_architecture.clone(),
+        cgroup_version: backend.record.runtime.cgroup_version.clone(),
+        security_options: backend.record.runtime.security_options.clone(),
+    };
+    match Box::pin(DockerStdioControl::open_with_pool_size(
+        &backend.runtime_command,
+        cwd,
+        &expected,
+        concurrency,
+    ))
+    .await
+    {
+        Ok(ctrl) => {
+            let ctrl_arc = Arc::new(ctrl);
+            backend.control_runner = Some(Arc::clone(&ctrl_arc));
+            Ok(Some(ctrl_arc))
+        }
+        Err(err) if transport_mode == "stdio" => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_campaign_runs(
     cfg: &CampaignConfig,
     run_specs: Vec<RunSpec>,
     campaign_root: &Path,
     vitest_root: &Path,
-    snapshot_dir: PathBuf,
-    snapshot_buffers: Option<Arc<SnapshotBuffers>>,
-    inventory_files: Vec<String>,
+    snapshot: CampaignSnapshotContext,
     env_map: Arc<IndexMap<String, String>>,
     cargo_cache: CargoCacheResources,
     container_backend: Option<Arc<ContainerBackend>>,
     concurrency: usize,
 ) -> Result<(Vec<ObservationRecord>, Vec<String>), String> {
     let vitest_root_arc = Arc::new(vitest_root.to_path_buf());
-    let snapshot_dir = Arc::new(snapshot_dir);
-    let inventory_files = Arc::new(inventory_files);
+    let snapshot_dir = Arc::new(snapshot.dir);
+    let snapshot_buffers = snapshot.buffers;
+    let in_memory_base_files = snapshot.in_memory_base_files;
+    let inventory_files = Arc::new(snapshot.inventory_files);
+    let repo_digest_arc = Arc::new(snapshot.repo_digest);
     let adapter_kind_owned = Arc::new(cfg.adapter_kind.clone());
     let adapter_exec_owned = Arc::new(cfg.adapter_exec.clone());
     let adapter_args_owned = Arc::new(cfg.adapter_args.clone());
@@ -1349,6 +1512,8 @@ async fn execute_campaign_runs(
         let repo_root_clone = Arc::clone(&vitest_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
         let snapshot_buffers_clone = snapshot_buffers.as_ref().map(Arc::clone);
+        let in_memory_base_files_clone = in_memory_base_files.as_ref().map(Arc::clone);
+        let repo_digest_clone = Arc::clone(&repo_digest_arc);
         let inventory_files_clone = Arc::clone(&inventory_files);
         let env_map_clone = Arc::clone(&env_map);
         let adapter_kind_clone = Arc::clone(&adapter_kind_owned);
@@ -1378,30 +1543,52 @@ async fn execute_campaign_runs(
                     );
                 }
             };
-            let run_dir = campaign_root_clone.join(format!("run-{:04}", spec.run_counter));
-            let ws = run_dir.join("workspace");
-            let ws_for_prep = ws.clone();
-            let snap_for_prep = Arc::clone(&snapshot_dir_clone);
-            let inv_for_prep = Arc::clone(&inventory_files_clone);
-            let wfiles_for_prep = spec.world_files.clone();
-            let cfiles_for_prep = spec.cand_files.clone();
-            let prep = tokio::task::spawn_blocking(move || {
-                let skip_paths = collect_overlay_paths(&wfiles_for_prep, &cfiles_for_prep);
-                let mat = if let Some(ref bufs) = snapshot_buffers_clone {
-                    materialize_snapshot_buffers(bufs, &ws_for_prep, Some(&skip_paths))
-                } else {
-                    copy_repository_files(
-                        &snap_for_prep,
-                        &ws_for_prep,
-                        &inv_for_prep,
-                        Some(&skip_paths),
-                    )
-                };
-                mat.and_then(|()| apply_overlay_files(&ws_for_prep, &wfiles_for_prep))
-                    .and_then(|()| apply_overlay_files(&ws_for_prep, &cfiles_for_prep))
-            })
-            .await
-            .unwrap_or_else(|e| Err(format!("WORKSPACE_PREP_JOIN_FAILED: {e}")));
+            let run_container_backend = match prepare_run_container_backend(
+                container_backend_clone.as_deref(),
+                repo_digest_clone.as_str(),
+                in_memory_base_files_clone.as_ref(),
+                &spec.world_files,
+                &spec.cand_files,
+            ) {
+                Ok(b) => b,
+                Err(err) => return (spec.slot_index, Err(err)),
+            };
+            let skip_disk_workspace = run_container_backend
+                .as_ref()
+                .is_some_and(|b| b.in_memory_workspace.is_some());
+            let (run_dir, ws, prep) = if skip_disk_workspace {
+                (
+                    campaign_root_clone.clone(),
+                    campaign_root_clone.clone(),
+                    Ok(()),
+                )
+            } else {
+                let run_dir = campaign_root_clone.join(format!("run-{:04}", spec.run_counter));
+                let ws = run_dir.join("workspace");
+                let ws_for_prep = ws.clone();
+                let snap_for_prep = Arc::clone(&snapshot_dir_clone);
+                let inv_for_prep = Arc::clone(&inventory_files_clone);
+                let wfiles_for_prep = spec.world_files.clone();
+                let cfiles_for_prep = spec.cand_files.clone();
+                let prep = tokio::task::spawn_blocking(move || {
+                    let skip_paths = collect_overlay_paths(&wfiles_for_prep, &cfiles_for_prep);
+                    let mat = if let Some(ref bufs) = snapshot_buffers_clone {
+                        materialize_snapshot_buffers(bufs, &ws_for_prep, Some(&skip_paths))
+                    } else {
+                        copy_repository_files(
+                            &snap_for_prep,
+                            &ws_for_prep,
+                            &inv_for_prep,
+                            Some(&skip_paths),
+                        )
+                    };
+                    mat.and_then(|()| apply_overlay_files(&ws_for_prep, &wfiles_for_prep))
+                        .and_then(|()| apply_overlay_files(&ws_for_prep, &cfiles_for_prep))
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("WORKSPACE_PREP_JOIN_FAILED: {e}")));
+                (run_dir, ws, prep)
+            };
 
             let outcome = match prep {
                 Ok(()) => {
@@ -1450,17 +1637,19 @@ async fn execute_campaign_runs(
                         &env_map_clone,
                         timeout_ms,
                         max_output_bytes,
-                        container_backend_clone.as_deref(),
+                        run_container_backend.as_ref(),
                     )
                     .await
                 }
                 Err(err) => Err(err),
             };
-            let run_dir_cleanup = run_dir;
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::remove_dir_all(&run_dir_cleanup);
-            })
-            .await;
+            if !skip_disk_workspace {
+                let run_dir_cleanup = run_dir;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = std::fs::remove_dir_all(&run_dir_cleanup);
+                })
+                .await;
+            }
             (spec.slot_index, outcome)
         });
     }
@@ -1788,6 +1977,13 @@ pub async fn verify_campaign_with_diagnostics(
     request: Value,
     options: &VerifyCampaignOptions,
 ) -> Result<(Value, Vec<String>), String> {
+    Box::pin(verify_campaign_with_diagnostics_inner(request, options)).await
+}
+
+async fn verify_campaign_with_diagnostics_inner(
+    request: Value,
+    options: &VerifyCampaignOptions,
+) -> Result<(Value, Vec<String>), String> {
     let mut iso_ctx = resolve_isolation_context(&request, options).await?;
     let cfg = parse_campaign_config(&request)?;
     let (root, inventory, world_adds_rust_source) =
@@ -1802,14 +1998,30 @@ pub async fn verify_campaign_with_diagnostics(
     std::fs::create_dir(&campaign_dir).map_err(|e| e.to_string())?;
     let campaign_root = node_realpath(&campaign_dir).map_err(|e| e.to_string())?;
 
+    type SnapshotInit = (
+        String,
+        Option<SnapshotBuffers>,
+        Option<Vec<InMemoryWorkspaceFile>>,
+    );
+    let container_in_memory_only = iso_ctx.container_backend.is_some()
+        && matches!(
+            cfg.adapter_kind.as_str(),
+            "bun-test" | "node-test" | "testforge-command"
+        );
     let snapshot_dir = campaign_root.join("snapshot");
-    let snapshot_init = (|| -> Result<(String, Option<SnapshotBuffers>), String> {
+    let snapshot_init = (|| -> Result<SnapshotInit, String> {
+        if container_in_memory_only
+            && let Some((digest, mem_files)) =
+                load_frozen_in_memory_snapshot(&root, &inventory.files, inventory.total_bytes)?
+        {
+            return Ok((digest, None, Some(mem_files)));
+        }
         copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
         let digest = repository_inventory_digest(&snapshot_dir, &inventory.files)?;
         let buffers = load_snapshot_buffers(&snapshot_dir, &inventory.files, inventory.total_bytes);
-        Ok((digest, buffers))
+        Ok((digest, buffers, None))
     })();
-    let (repo_digest, snapshot_buffers) = match snapshot_init {
+    let (repo_digest, snapshot_buffers, in_memory_base_files) = match snapshot_init {
         Ok(res) => res,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&campaign_root);
@@ -1817,6 +2029,7 @@ pub async fn verify_campaign_with_diagnostics(
         }
     };
     let snapshot_buffers = snapshot_buffers.map(Arc::new);
+    let in_memory_base_files = in_memory_base_files.map(Arc::new);
 
     let run_specs = build_run_specs(&cfg);
     let env_map = Arc::new(environment_from_allowlist(&iso_ctx.allowlist));
@@ -1837,25 +2050,53 @@ pub async fn verify_campaign_with_diagnostics(
     )
     .await;
 
+    let stdio_control_to_close = if let Some(ref mut backend) = iso_ctx.container_backend {
+        match setup_container_stdio_control(
+            backend,
+            &iso_ctx.container_transport_mode,
+            &iso_ctx.container_cwd,
+            concurrency,
+        )
+        .await
+        {
+            Ok(ctrl) => ctrl,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&campaign_root);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let container_backend_arc = iso_ctx.container_backend.take().map(Arc::new);
     let vitest_root = options
         .vitest_dependency_root
         .clone()
         .unwrap_or_else(|| root.clone());
+    let snapshot = CampaignSnapshotContext {
+        dir: snapshot_dir,
+        buffers: snapshot_buffers,
+        in_memory_base_files,
+        inventory_files: inventory.files,
+        repo_digest: repo_digest.clone(),
+    };
     let run_result = execute_campaign_runs(
         &cfg,
         run_specs,
         &campaign_root,
         &vitest_root,
-        snapshot_dir,
-        snapshot_buffers,
-        inventory.files,
+        snapshot,
         env_map,
         cargo_cache,
         container_backend_arc.as_ref().map(Arc::clone),
         concurrency,
     )
     .await;
+
+    if let Some(ctrl) = stdio_control_to_close {
+        ctrl.close().await;
+    }
 
     let _ = std::fs::remove_dir_all(&campaign_root);
     let (observations, diagnostics) = run_result?;

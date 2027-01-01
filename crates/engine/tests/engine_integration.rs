@@ -19,7 +19,8 @@ use assertledger_engine::connection::{
     connect_client, create_codex_project_config, disconnect_client, plan_client_connection,
 };
 use assertledger_engine::container::{
-    build_compressed_upload_archive, parse_container_runtime_command, parse_container_transport,
+    ArchiveFileEntry, ContainerAsset, build_compressed_upload_archive, build_upload_archive,
+    build_upload_archive_from_entries, parse_container_runtime_command, parse_container_transport,
     read_container_result_archive,
 };
 use assertledger_engine::demo::run_fixture_demo_with;
@@ -244,13 +245,140 @@ fn container_transport_command_docker_create_and_tar_archive_roundtrip() {
     );
     assert_eq!(read_container_result_archive(&tar, 4), None);
 
-    // Compressed upload archive builds cleanly for a temp workspace.
     let ws = temp_dir("upload");
     std::fs::write(ws.join("index.js"), "export const x = 1;\n").unwrap();
     let gz =
         build_compressed_upload_archive(&ws, Some("export default async function*() {}\n"), &[])
             .expect("build compressed upload");
     assert!(gz.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn in_memory_upload_archive_matches_disk_archive_and_rejects_invalid_paths() {
+    let ws = temp_dir("upload-mem-parity");
+    std::fs::create_dir_all(ws.join("src/nested")).unwrap();
+    std::fs::create_dir_all(ws.join("tests")).unwrap();
+    let long_rel = format!("src/nested/{}.js", "a".repeat(110));
+    std::fs::write(ws.join("package.json"), "{\"type\":\"module\"}\n").unwrap();
+    std::fs::write(
+        ws.join("src/sum.js"),
+        "export const add = (a, b) => a + b;\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join(&long_rel), "export default 42;\n").unwrap();
+    std::fs::write(ws.join("tests/base.test.js"), "export {};\n").unwrap();
+
+    let assets = vec![ContainerAsset {
+        name: "bun-preload.mjs".to_string(),
+        content: "export const ready = true;\n".to_string(),
+    }];
+    let disk_raw = build_upload_archive(
+        &ws,
+        Some("export default async function*() {}\n"),
+        &assets,
+        false,
+    )
+    .expect("build disk raw tar");
+    let entries = vec![
+        ArchiveFileEntry {
+            path: "tests/base.test.js",
+            bytes: b"export {};\n",
+        },
+        ArchiveFileEntry {
+            path: long_rel.as_str(),
+            bytes: b"export default 42;\n",
+        },
+        ArchiveFileEntry {
+            path: "src/sum.js",
+            bytes: b"export const add = (a, b) => a + b;\n",
+        },
+        ArchiveFileEntry {
+            path: "package.json",
+            bytes: b"{\"type\":\"module\"}\n",
+        },
+    ];
+    let mem_raw = build_upload_archive_from_entries(
+        &entries,
+        Some("export default async function*() {}\n"),
+        &assets,
+        false,
+    )
+    .expect("build in-memory raw tar");
+    assert_eq!(mem_raw, disk_raw);
+
+    let mem_gz = build_upload_archive_from_entries(
+        &entries,
+        Some("export default async function*() {}\n"),
+        &assets,
+        true,
+    )
+    .expect("build in-memory gzipped tar");
+    assert!(mem_gz.starts_with(&[0x1f, 0x8b]));
+
+    for bad_path in [
+        "../escape.js",
+        "/abs.js",
+        "a\\b.js",
+        "a//b.js",
+        "a/\0b.js",
+        "",
+    ] {
+        assert_eq!(
+            build_upload_archive_from_entries(
+                &[ArchiveFileEntry {
+                    path: bad_path,
+                    bytes: b"x",
+                }],
+                None,
+                &[],
+                false,
+            )
+            .unwrap_err(),
+            "CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED"
+        );
+    }
+
+    assert_eq!(
+        build_upload_archive_from_entries(
+            &[
+                ArchiveFileEntry {
+                    path: "src/a.js",
+                    bytes: b"1",
+                },
+                ArchiveFileEntry {
+                    path: "src/a.js",
+                    bytes: b"2",
+                },
+            ],
+            None,
+            &[],
+            false,
+        )
+        .unwrap_err(),
+        "CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED"
+    );
+
+    assert_eq!(
+        build_upload_archive_from_entries(
+            &[
+                ArchiveFileEntry {
+                    path: "src",
+                    bytes: b"1",
+                },
+                ArchiveFileEntry {
+                    path: "src/a.js",
+                    bytes: b"2",
+                },
+            ],
+            None,
+            &[],
+            false,
+        )
+        .unwrap_err(),
+        "CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED"
+    );
+
     let _ = std::fs::remove_dir_all(&ws);
 }
 
