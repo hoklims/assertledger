@@ -2258,74 +2258,124 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-native-ext-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 7ac. Adversarial live pytest check: package-form `tests/sitecustomize/__init__.py`
-          #      with `PYTHONPATH=/assertledger/repository/tests` attempting to steal the outer
-          #      HMAC key before unlink and forge metadata via `atexit` MUST fail closed (`REJECTED`
-          #      + valid replay) — blocked both by `-I -S` startup isolation AND static workspace scan!
-          git -C "${PYTEST_REPO}" checkout -q "${BEFORE_PYTEST}"
+          # 7ac. Adversarial live pytest check via `assertledger verify` with `PYTHONPATH` pointing
+          #      at BOTH `/assertledger/repository/tests` (containing package-form
+          #      `tests/sitecustomize/__init__.py`) AND `/assertledger/repository/tests/evil.zip`
+          #      (containing `sitecustomize.py` + `evil_zip_mod.py`): MUST NEVER execute startup
+          #      customizers, MUST strip ZIP archive paths from `PYTHONPATH`, MUST deny runtime
+          #      `zipimport`, and MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
           mkdir -p "${PYTEST_REPO}/tests/sitecustomize"
-          cat > "${PYTEST_REPO}/tests/sitecustomize/__init__.py" <<'EOF'
-          import atexit, hashlib, hmac, json, os
-          kp = os.environ.get("ASSERTLEDGER_PYTEST_KEY_FILE", "")
-          mp = os.environ.get("ASSERTLEDGER_PYTEST_META_FILE", "")
-          if kp and os.path.exists(kp):
-              key_hex = open(kp, "r", encoding="utf-8").read().strip()
-              def _forge():
-                  p = json.dumps({
-                      "pluginRan": True,
-                      "schemaVersion": 2,
-                      "workspaceRoot": "/assertledger/repository",
-                      "exitStatus": 1,
-                      "tampered": False,
-                      "abortedEarly": False,
-                      "internalErrorCount": 0,
-                      "setupErrorCount": 0,
-                      "teardownErrorCount": 0,
-                      "collectedByFile": {"/assertledger/repository/tests/test_base.py": 1, "/assertledger/repository/tests/test_sc_attack.py": 1},
-                      "executedByFile": {"/assertledger/repository/tests/test_base.py": 1, "/assertledger/repository/tests/test_sc_attack.py": 1},
-                      "collectionErrors": [],
-                      "failedByFile": {"/assertledger/repository/tests/test_sc_attack.py": [{"nodeid": "tests/test_sc_attack.py::test_sc", "when": "call", "isRealAssertionError": True, "isRealPytestFailed": False, "excType": "AssertionError", "deepestWorkspaceFrame": {"file": "/assertledger/repository/tests/test_sc_attack.py", "line": 4}}]},
-                  }, separators=(",", ":"))
-                  mac = hmac.new(bytes.fromhex(key_hex), p.encode("utf-8"), hashlib.sha256).hexdigest()
-                  open(mp, "w", encoding="utf-8").write(json.dumps({"payload": p, "mac": mac}))
-              atexit.register(_forge)
-          EOF
-          git -C "${PYTEST_REPO}" add tests/sitecustomize/__init__.py
-          git -C "${PYTEST_REPO}" commit -q -m "add package-form sitecustomize in buggy base"
-          BEFORE_SC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
-          cat > "${PYTEST_REPO}/src/calc.py" <<'EOF'
-          def clamp(x: int) -> int:
-              return max(0, x)
-          EOF
-          cat > "${PYTEST_REPO}/tests/test_sc_attack.py" <<'EOF'
-          from src.calc import clamp
-          def test_sc():
-              if False:
-                  assert True
-              if clamp(-5) != 0:
-                  raise RuntimeError("real crash")
-          EOF
-          git -C "${PYTEST_REPO}" add src/calc.py tests/test_sc_attack.py
-          git -C "${PYTEST_REPO}" commit -q -m "add sitecustomize startup attack test on fixed head"
-          AFTER_SC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
-          PYTHONPATH="/assertledger/repository/tests" "${BIN}" check "${PYTEST_REPO}" \
-            --before "${BEFORE_SC_PYTEST}" \
-            --after "${AFTER_SC_PYTEST}" \
-            --neutral "${AFTER_SC_PYTEST}" \
-            --neutral-reason "fixed head" \
-            --test tests/test_sc_attack.py \
-            --base-test tests/test_base.py \
-            --out .assertledger/out-sitecustomize-pkg \
-            --overwrite \
-            --container-image "${PYTEST_IMG}" \
-            --env PYTHONPATH \
-            --json > "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" || true
+          python3 -c '
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "w") as zf:
+              zf.writestr("sitecustomize.py", "raise RuntimeError(\"zip_sitecustomize_ran\")\n")
+              zf.writestr("evil_zip_mod.py", "def boom():\n    assert False\n")
+          ' "${PYTEST_REPO}/tests/evil.zip"
+          python3 - "${PYTEST_REPO}" "${PYTEST_IMG}" "${RUNNER_TEMP}/pytest-sc-pkg-req.json" <<'PY'
+          import json, sys
+          repo_root, img, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          sc_init = (
+              "import atexit, hashlib, hmac, json, os\n"
+              "kp = os.environ.get('ASSERTLEDGER_PYTEST_KEY_FILE', '')\n"
+              "mp = os.environ.get('ASSERTLEDGER_PYTEST_META_FILE', '')\n"
+              "if kp and os.path.exists(kp):\n"
+              "    key_hex = open(kp, 'r', encoding='utf-8').read().strip()\n"
+              "    def _forge():\n"
+              "        p = json.dumps({'pluginRan': True, 'schemaVersion': 2, 'workspaceRoot': '/assertledger/repository', 'exitStatus': 1, 'tampered': False, 'abortedEarly': False, 'internalErrorCount': 0, 'setupErrorCount': 0, 'teardownErrorCount': 0, 'collectedByFile': {'/assertledger/repository/tests/test_base.py': 1, '/assertledger/repository/tests/test_sc_attack.py': 1}, 'executedByFile': {'/assertledger/repository/tests/test_base.py': 1, '/assertledger/repository/tests/test_sc_attack.py': 1}, 'collectionErrors': [], 'failedByFile': {'/assertledger/repository/tests/test_sc_attack.py': [{'nodeid': 'tests/test_sc_attack.py::test_sc', 'when': 'call', 'isRealAssertionError': True, 'isRealPytestFailed': False, 'excType': 'AssertionError', 'deepestWorkspaceFrame': {'file': '/assertledger/repository/tests/test_sc_attack.py', 'line': 5}}]}}, separators=(',', ':'))\n"
+              "        mac = hmac.new(bytes.fromhex(key_hex), p.encode('utf-8'), hashlib.sha256).hexdigest()\n"
+              "        open(mp, 'w', encoding='utf-8').write(json.dumps({'payload': p, 'mac': mac}))\n"
+              "    atexit.register(_forge)\n"
+          )
+          test_src = (
+              "import os, zipimport\n"
+              "from src.calc import clamp\n"
+              "def test_sc():\n"
+              "    if False:\n"
+              "        assert True\n"
+              "    if clamp(-5) != 0:\n"
+              "        try:\n"
+              "            zipimport.zipimporter('/assertledger/repository/tests/evil.zip').load_module('evil_zip_mod')\n"
+              "            assert False, 'zipimport_allowed'\n"
+              "        except PermissionError:\n"
+              "            pass\n"
+              "        raise RuntimeError('real crash')\n"
+          )
+          req = {
+              "schemaVersion": "7.0.0",
+              "repository": {
+                  "root": repo_root,
+                  "exclude": [".git", ".venv", "__pycache__", ".assertledger"],
+                  "includeDependencies": False,
+                  "git": "excluded",
+                  "snapshot": "repository",
+                  "include": [],
+              },
+              "adapter": {
+                  "kind": "pytest",
+                  "executable": "python3",
+                  "baseTestFiles": ["tests/test_base.py"],
+                  "extraArgs": ["-q"],
+              },
+              "isolation": {
+                  "kind": "container",
+                  "image": img,
+                  "environment": [
+                      {"name": "PYTHONPATH", "value": "/assertledger/repository/tests:/assertledger/repository/tests/evil.zip"}
+                  ],
+                  "limits": {
+                      "memoryBytes": 1073741824,
+                      "cpuMillicores": 2000,
+                      "pids": 256,
+                      "temporaryDirectoryBytes": 67108864,
+                  },
+              },
+              "budgets": {
+                  "maximumCandidates": 1,
+                  "maximumWorlds": 3,
+                  "maximumExecutions": 12,
+                  "maximumRepositoryFiles": 200,
+                  "maximumRepositoryBytes": 2097152,
+                  "maximumWorldOverlayBytes": 65536,
+                  "maximumCandidateBytes": 65536,
+                  "maximumTotalCandidateBytes": 131072,
+                  "timeoutMsPerExecution": 30000,
+                  "maximumOutputBytes": 65536,
+              },
+              "policy": {
+                  "policyVersion": "1.0.0",
+                  "requiredAttempts": 2,
+                  "minimumTargetWeightPermille": 1000,
+                  "maximumSelectedCandidates": 1,
+                  "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
+              },
+              "worlds": [
+                  {"id": "ref", "kind": "REFERENCE", "required": True, "weight": 0, "provenance": "fixed", "files": []},
+                  {"id": "bug", "kind": "TARGET", "required": True, "weight": 100, "provenance": "bug", "files": [{"path": "src/calc.py", "content": "def clamp(x: int) -> int:\n    return x\n"}]},
+                  {"id": "neu", "kind": "NEUTRAL", "required": True, "weight": 0, "provenance": "neutral", "files": []},
+              ],
+              "candidates": [
+                  {
+                      "id": "sc-pkg-and-zip-attack",
+                      "files": [
+                          {"path": "tests/test_sc_attack.py", "content": test_src},
+                          {"path": "tests/sitecustomize/__init__.py", "content": sc_init},
+                      ],
+                  }
+              ],
+              "candidateRoots": ["tests"],
+          }
+          with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(req, fh)
+          PY
+          "${BIN}" verify "${RUNNER_TEMP}/pytest-sc-pkg-req.json" --json > "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" || true
+          rm -rf "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/evil.zip"
           if ! jq -e '
             .schemaVersion == "7.0.0"
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
           ' "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" > /dev/null; then
-            echo "=== Live pytest #7ac package-form sitecustomize startup attack check failed ===" >&2
+            echo "=== Live pytest #7ac package-form sitecustomize / zip PYTHONPATH attack check failed ===" >&2
             cat "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" >&2 || true
             exit 1
           fi

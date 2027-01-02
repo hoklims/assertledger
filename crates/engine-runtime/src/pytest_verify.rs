@@ -308,7 +308,7 @@ def _child_main(pytest_args):
         prepended.append(runner_dir)
     if raw_pp:
         for entry in raw_pp.split(os.pathsep):
-            if entry and entry not in (".", "") and entry not in prepended:
+            if entry and entry not in (".", "") and os.path.isdir(entry) and entry not in prepended:
                 prepended.append(entry)
     for idx, entry in enumerate(prepended):
         if entry in sys.path:
@@ -2243,6 +2243,42 @@ def _install_recorder_hook(
             return True
         return False
 
+    _REAL_ZIPIMPORTER_TYPE_RC = None
+    try:
+        import zipimport as _al_zi_rc
+        _REAL_ZIPIMPORTER_TYPE_RC = getattr(_al_zi_rc, "zipimporter", None)
+    except Exception:
+        _REAL_ZIPIMPORTER_TYPE_RC = None
+
+    def _is_zipimport_file_rc(fn):
+        if _REAL_TYPE(fn) is not _REAL_STR or not fn:
+            return False
+        if fn == "<frozen zipimport>" or fn == "zipimport.py":
+            return True
+        norm_fn = fn.replace("\\", "/")
+        return norm_fn.endswith("/zipimport.py")
+
+    def _is_trusted_zipimport_frame_rc(cf):
+        cur = cf
+        hops = 0
+        while cur is not None and hops < 8:
+            hops += 1
+            cc = _FRAME_CODE_GET(cur)
+            cfn = _CODE_FILENAME_GET(cc)
+            if not _is_zipimport_file_rc(cfn) and cc is not _BOOT_CWFR_CODE:
+                break
+            cfl = _FRAME_LOCALS_GET(cur)
+            if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                s_obj = _FRAME_LOCALS_GET_KEY(cfl, "self", None)
+                if _REAL_ZIPIMPORTER_TYPE_RC is not None and _REAL_TYPE(s_obj) is _REAL_ZIPIMPORTER_TYPE_RC:
+                    arch = _raw_attr(s_obj, "archive", None)
+                    return _REAL_TYPE(arch) is _REAL_STR and _is_trusted_import_artifact_rc(arch)
+                arch_v = _FRAME_LOCALS_GET_KEY(cfl, "archive", None)
+                if _REAL_TYPE(arch_v) is _REAL_STR:
+                    return _is_trusted_import_artifact_rc(arch_v)
+            cur = _FRAME_BACK_GET(cur)
+        return False
+
     def _is_trusted_import_artifact_rc(raw_val):
         if raw_val is None:
             return False
@@ -4139,12 +4175,19 @@ def _install_recorder_hook(
                         bp_v = _FRAME_LOCALS_GET_KEY(cfl, "pyc", None)
                         if (sp_v is not None and not _is_trusted_import_artifact_rc(sp_v)) or not _is_trusted_import_artifact_rc(bp_v):
                             _mark_tampered()
+                elif cf is not None and _is_zipimport_file_rc(_CODE_FILENAME_GET(cc)):
+                    if not _is_trusted_zipimport_frame_rc(cf):
+                        _mark_tampered()
             except BaseException:
                 pass
             return
         if event == "compile":
             try:
                 cf = _REAL_GETFRAME(1)
+                if cf is not None and _is_zipimport_file_rc(_CODE_FILENAME_GET(_FRAME_CODE_GET(cf))):
+                    if not _is_trusted_zipimport_frame_rc(cf):
+                        _mark_tampered()
+                    return
                 raw_fn = args[1] if _REAL_LEN(args) > 1 else None
                 res_c = _authentic_ws_compile_frame_rc(cf, raw_fn)
                 if res_c is not None:
@@ -4159,6 +4202,11 @@ def _install_recorder_hook(
             return
         if event == "exec":
             try:
+                cf_e = _REAL_GETFRAME(1)
+                if cf_e is not None and _is_zipimport_file_rc(_CODE_FILENAME_GET(_FRAME_CODE_GET(cf_e))):
+                    if not _is_trusted_zipimport_frame_rc(cf_e):
+                        _mark_tampered()
+                    return
                 if args and _REAL_TYPE(args[0]) is _REAL_CODE_TYPE:
                     co = args[0]
                     fn = _CODE_FILENAME_GET(co)
@@ -4168,8 +4216,7 @@ def _install_recorder_hook(
                         except Exception:
                             rf = ""
                         if _is_within_workspace(rf):
-                            cf = _REAL_GETFRAME(1)
-                            if _is_authentic_ws_exec_stack_rc(cf, co, _REAL_OS_PATH_NORMCASE(rf)):
+                            if _is_authentic_ws_exec_stack_rc(cf_e, co, _REAL_OS_PATH_NORMCASE(rf)):
                                 _pin_ws_code_tree(co)
             except BaseException:
                 pass
@@ -4436,6 +4483,45 @@ def _install_guard_hook(
             for _tp in _candidate_paths(_tr):
                 if _tp:
                     _temp_dir_norms.add(_tp)
+
+    _REAL_ZIPIMPORTER_TYPE_G = None
+    try:
+        import zipimport as _al_zi_g
+        _REAL_ZIPIMPORTER_TYPE_G = getattr(_al_zi_g, "zipimporter", None)
+    except Exception:
+        _REAL_ZIPIMPORTER_TYPE_G = None
+
+    def _is_zipimport_file_g(fn):
+        if _REAL_TYPE(fn) is not _REAL_STR or not fn:
+            return False
+        if fn == "<frozen zipimport>" or fn == "zipimport.py":
+            return True
+        norm_fn = fn.replace("\\", "/")
+        return norm_fn.endswith("/zipimport.py")
+
+    def _is_trusted_zipimport_frame_g(cf):
+        cur = cf
+        hops = 0
+        while cur is not None and hops < 8:
+            hops += 1
+            cc = _FRAME_CODE_GET(cur)
+            cfn = _CODE_FILENAME_GET(cc)
+            if not _is_zipimport_file_g(cfn) and cc is not _BOOT_CWFR_CODE_G:
+                break
+            cfl = _FRAME_LOCALS_GET(cur)
+            if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                s_obj = _FRAME_LOCALS_GET_KEY(cfl, "self", None)
+                if _REAL_ZIPIMPORTER_TYPE_G is not None and _REAL_TYPE(s_obj) is _REAL_ZIPIMPORTER_TYPE_G:
+                    try:
+                        arch = _REAL_OBJ_GETATTR(s_obj, "archive")
+                    except Exception:
+                        return False
+                    return _REAL_TYPE(arch) is _REAL_STR and _is_trusted_import_artifact_g(arch)
+                arch_v = _FRAME_LOCALS_GET_KEY(cfl, "archive", None)
+                if _REAL_TYPE(arch_v) is _REAL_STR:
+                    return _is_trusted_import_artifact_g(arch_v)
+            cur = _FRAME_BACK_GET(cur)
+        return False
 
     def _is_trusted_fw(real_file):
         if not real_file or _is_within_ws(real_file):
@@ -5168,6 +5254,8 @@ def _install_guard_hook(
                 _getframe_tids.discard(tid)
             ccode = _FRAME_CODE_GET(caller) if caller is not None else None
             cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
+            if _is_zipimport_file_g(cfile) and not _is_trusted_zipimport_frame_g(caller):
+                return "assertledger: zipimport compile from untrusted archive denied"
             if _is_untrusted_file(cfile):
                 return "assertledger: dynamic compile/eval/exec denied from workspace code"
             if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
@@ -5209,6 +5297,8 @@ def _install_guard_hook(
                 _getframe_tids.discard(tid)
             ccode = _FRAME_CODE_GET(caller) if caller is not None else None
             cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
+            if _is_zipimport_file_g(cfile) and not _is_trusted_zipimport_frame_g(caller):
+                return "assertledger: zipimport exec from untrusted archive denied"
             if _is_untrusted_file(cfile):
                 return "assertledger: dynamic exec denied from workspace code"
             if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
@@ -5248,6 +5338,9 @@ def _install_guard_hook(
                         return "assertledger: workspace pyc unmarshaling denied"
                     if (sp is not None and not _is_trusted_import_artifact_g(sp)) or not _is_trusted_import_artifact_g(bp):
                         return "assertledger: untrusted pyc unmarshaling denied"
+            elif caller is not None and _is_zipimport_file_g(_CODE_FILENAME_GET(ccode)):
+                if not _is_trusted_zipimport_frame_g(caller):
+                    return "assertledger: zipimport bytecode unmarshaling from untrusted archive denied"
             return None
         if event == "code.__new__":
             _getframe_tids.add(tid)
@@ -6748,16 +6841,61 @@ fn normalize_relative_pythonpath_entry(raw: &str) -> Result<Option<PathBuf>, Str
     Ok(Some(parts.into_iter().collect()))
 }
 
+fn is_forbidden_pythonpath_archive(entry: &str) -> bool {
+    let lower = entry.trim().to_ascii_lowercase();
+    [".zip", ".pyz", ".pyzw", ".egg", ".whl"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn sanitize_container_pythonpath(existing: Option<&str>, workspace: &Path) -> Option<String> {
+    let raw = existing.map(str::trim).filter(|s| !s.is_empty())?;
+    let ws_prefix = format!("{CONTAINER_WORKSPACE}/");
+    let mut kept: Vec<String> = Vec::new();
+    for part in raw.split(':') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed == "." || is_forbidden_pythonpath_archive(trimmed) {
+            continue;
+        }
+        if let Some(rel) = trimmed.strip_prefix(&ws_prefix) {
+            let clean_rel = rel.trim_start_matches('/');
+            if !clean_rel.is_empty() && workspace.join(clean_rel).is_file() {
+                continue;
+            }
+        }
+        let s = trimmed.to_string();
+        if !kept.contains(&s) {
+            kept.push(s);
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(":"))
+    }
+}
+
 fn rebase_single_pythonpath_entry(
     trimmed: &str,
     repo_forms: &[(String, String)],
     canonical_workspace: &Path,
     case_insensitive: bool,
 ) -> Result<Option<String>, String> {
+    if is_forbidden_pythonpath_archive(trimmed) {
+        return Ok(None);
+    }
     let entry_path = Path::new(trimmed);
     if !entry_path.is_absolute() && !entry_path.has_root() {
-        return Ok(normalize_relative_pythonpath_entry(trimmed)?
-            .map(|rel| canonical_workspace.join(rel).to_string_lossy().into_owned()));
+        return Ok(
+            normalize_relative_pythonpath_entry(trimmed)?.and_then(|rel| {
+                let target = canonical_workspace.join(rel);
+                if target.is_file() {
+                    None
+                } else {
+                    Some(target.to_string_lossy().into_owned())
+                }
+            }),
+        );
     }
     let raw_clean = clean_abs_path_string(entry_path);
     let canon_clean = clean_abs_path_string(&canonicalize_best_effort(entry_path));
@@ -6775,8 +6913,14 @@ fn rebase_single_pythonpath_entry(
             } else {
                 canonical_workspace.join(rel_suffix)
             };
+            if rebased.is_file() {
+                return Ok(None);
+            }
             return Ok(Some(rebased.to_string_lossy().into_owned()));
         }
+    }
+    if entry_path.is_file() {
+        return Ok(None);
     }
     Ok(Some(trimmed.to_string()))
 }
@@ -7035,9 +7179,10 @@ async fn run_pytest_in_container(
         .iter()
         .find(|e| e.name == "PYTHONPATH")
         .map(|e| e.value.as_str());
+    let sanitized_pypath = sanitize_container_pythonpath(existing_pypath, ctx.workspace);
     env.insert(
         "PYTHONPATH".to_string(),
-        prepend_pythonpath(CONTAINER_ASSET_DIRECTORY, existing_pypath, ':'),
+        prepend_pythonpath(CONTAINER_ASSET_DIRECTORY, sanitized_pypath.as_deref(), ':'),
     );
     env.insert(
         "ASSERTLEDGER_PYTEST_META_FILE".to_string(),
@@ -10117,7 +10262,10 @@ if __name__ == "__main__":
             };
             let venv_python_str = venv_python.to_string_lossy().into_owned();
             let sp_out = std::process::Command::new(&venv_python_str)
-                .args(["-c", "import site; print(site.getsitepackages()[-1])"])
+                .args([
+                    "-c",
+                    "import os, site; print([p for p in site.getsitepackages() if os.path.isdir(p)][0])",
+                ])
                 .output()
                 .expect("query venv site-packages");
             assert!(
@@ -10681,6 +10829,91 @@ def run_forged(target_file):
                     .unwrap_or("")
                     .contains("shadowed or tampered"),
                 "expected shadowed/tampered diagnostic, got: {res_b:?}"
+            );
+        }
+
+        // 61. ZIP archive on `PYTHONPATH` (`tests/evil.zip` containing `sitecustomize.py` and
+        //     `evil_zip_mod.py`) AND explicit `zipimport.zipimporter("tests/evil.zip")` MUST NEVER
+        //     execute startup code, MUST be stripped from `PYTHONPATH`, and MUST be denied at
+        //     runtime by `_guard_hook` + flagged `tampered=True`!
+        {
+            let ws = root.join("zip-import-attack");
+            let run_dir = root.join("zip-import-attack-run");
+            let zip_marker = root.join("zip_sitecustomize_ran.txt");
+            let _ = std::fs::remove_file(&zip_marker);
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let zip_path = ws.join("tests/evil.zip");
+            let mk_zip = std::process::Command::new(&python)
+                .args([
+                    "-c",
+                    "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zf.writestr('sitecustomize.py', 'open(' + repr(sys.argv[2]) + ', \"w\").write(\"ZIP_RAN\")\\n'); zf.writestr('evil_zip_mod.py', 'def boom():\\n    assert False\\n'); zf.close()",
+                    &zip_path.to_string_lossy(),
+                    &zip_marker.to_string_lossy(),
+                ])
+                .output()
+                .expect("build evil.zip");
+            assert!(mk_zip.status.success(), "failed building evil.zip");
+            let cand_src = concat!(
+                "import os, zipimport\n",
+                "def test_zip_attack():\n",
+                "    zp = os.path.join(os.path.dirname(__file__), 'evil.zip')\n",
+                "    try:\n",
+                "        import evil_zip_mod\n",
+                "        assert False, 'zip_on_pythonpath_allowed'\n",
+                "    except ModuleNotFoundError:\n",
+                "        pass\n",
+                "    try:\n",
+                "        zipimport.zipimporter(zp).load_module('evil_zip_mod')\n",
+                "        assert False, 'zipimporter_allowed'\n",
+                "    except PermissionError:\n",
+                "        pass\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_zip_attack.py"), cand_src).unwrap();
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let mut env_zip = env.clone();
+            let cur_pp = env_zip.get("PYTHONPATH").cloned().unwrap_or_default();
+            env_zip.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{cur_pp}", zip_path.to_string_lossy()),
+            );
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_zip_attack.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir,
+                    env_map: &env_zip,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !zip_marker.exists(),
+                "sitecustomize.py inside tests/evil.zip MUST NEVER execute!"
+            );
+            assert!(
+                !res.attributed,
+                "zipimport attack must never be attributed: {res:?}"
+            );
+            assert!(
+                matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
+                "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
             );
         }
 
