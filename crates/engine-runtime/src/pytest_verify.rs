@@ -3397,7 +3397,15 @@ def _bootstrap():
                 return True
         return False
 
-    _al_sys.path[:] = [p for p in _al_sys.path if not _is_ws_path_entry(p)]
+    _orig_ws_entries = []
+    _kept_sys_path = []
+    for _sp in _al_sys.path:
+        if _is_ws_path_entry(_sp):
+            if isinstance(_sp, str) and _sp:
+                _orig_ws_entries.append(_sp)
+        else:
+            _kept_sys_path.append(_sp)
+    _al_sys.path[:] = _kept_sys_path
 
     def _assert_not_ws_mod(mod_obj, mod_name):
         mf = getattr(mod_obj, "__file__", None)
@@ -3907,11 +3915,17 @@ def _bootstrap():
     res_fd = None
     ipc_sock = None
     direct_out_fd = None
-    # Restore workspace_root ahead of site-packages (right after plugin_dir if present)
-    # AFTER _guard_hook is active and all crypto/stdlib/framework modules are already
-    # loaded in sys.modules, preserving normal pytest precedence for repository modules
-    # over unrelated installed packages (e.g. root `click.py` vs site-packages/click).
-    if workspace_root and workspace_root not in _al_sys.path:
+    # Restore scrubbed workspace import entries (e.g. `PYTHONPATH=src` for src-layout
+    # repositories) and `workspace_root` ahead of site-packages (right after plugin_dir
+    # if present) AFTER _guard_hook is active and all crypto/stdlib/framework modules
+    # are already loaded in sys.modules.
+    _restore_entries = []
+    for _entry in _orig_ws_entries:
+        if _entry not in _restore_entries and _entry not in _al_sys.path:
+            _restore_entries.append(_entry)
+    if workspace_root and workspace_root not in _restore_entries and workspace_root not in _al_sys.path:
+        _restore_entries.append(workspace_root)
+    if _restore_entries:
         _plugin_dir = _al_os.path.dirname(plugin_file) if plugin_file else ""
         _ins_idx = 0
         if _plugin_dir and _al_sys.path:
@@ -3920,7 +3934,8 @@ def _bootstrap():
                     _ins_idx = 1
             except Exception:
                 _ins_idx = 0
-        _al_sys.path.insert(_ins_idx, workspace_root)
+        for _off, _entry in enumerate(_restore_entries):
+            _al_sys.path.insert(_ins_idx + _off, _entry)
 
 
 _bootstrap()
@@ -6866,6 +6881,58 @@ if __name__ == "__main__":
                 res.diagnostic
             );
             assert!(!res.attributed);
+        }
+
+        // 45. `src`-layout repository with configured `PYTHONPATH=src` MUST restore the
+        //     scrubbed workspace `src` import entry after `_bootstrap()` + `_guard_hook`
+        //     so `from mylib.calc import clamp` resolves cleanly without `ModuleNotFoundError`.
+        {
+            let case_dir = root.join("src-layout-pythonpath");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("src/mylib")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("src/mylib/__init__.py"), "").unwrap();
+            std::fs::write(
+                ws.join("src/mylib/calc.py"),
+                "def clamp(x):\n    return x\n",
+            )
+            .unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let cand_src =
+                "from mylib.calc import clamp\ndef test_src_layout():\n    assert clamp(-5) == 0\n";
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let mut src_env = env.clone();
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let existing = src_env.get("PYTHONPATH").cloned().unwrap_or_default();
+            src_env.insert("PYTHONPATH".to_string(), format!("src{sep}{existing}"));
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &src_env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "src-layout PYTHONPATH=src must be restored after bootstrap: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
         }
 
         let _ = std::fs::remove_dir_all(&root);
