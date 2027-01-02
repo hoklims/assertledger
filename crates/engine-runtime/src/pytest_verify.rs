@@ -839,6 +839,8 @@ def _install_recorder_hook(
     _REAL_CODE_TYPE = _al_types.CodeType
     _REAL_GEN_TYPE = _al_types.GeneratorType
     _REAL_MODULE_TYPE = _al_types.ModuleType
+    _REAL_MAPPING_PROXY = _al_types.MappingProxyType
+    _REAL_OBJ_GETATTR = _al_builtins.object.__getattribute__
     _REAL_MEMBER_DESC_TYPE = _al_types.MemberDescriptorType
     _REAL_GETSET_DESC_TYPE = _al_types.GetSetDescriptorType
     _TB_FRAME_GET = _REAL_TRACEBACK_TYPE.tb_frame.__get__
@@ -1109,14 +1111,18 @@ def _install_recorder_hook(
             _add_fn_code_tree(_runner_catch_codes, getattr(_al_pr_rc, _rfn, None))
     except Exception:
         pass
+    _PYTEST_TESTCALL_DISPATCH_CODES = set()
     try:
         import _pytest.python as _al_py_rc
         _add_fn_code_tree(_runner_catch_codes, getattr(_al_py_rc, "pytest_pyfunc_call", None))
+        _add_fn_code(_PYTEST_TESTCALL_DISPATCH_CODES, getattr(_al_py_rc, "pytest_pyfunc_call", None))
         _fn_cls = getattr(_al_py_rc, "Function", None)
         if _fn_cls is not None:
             _add_fn_code_tree(_runner_catch_codes, getattr(_fn_cls, "runtest", None))
+            _add_fn_code(_PYTEST_TESTCALL_DISPATCH_CODES, getattr(_fn_cls, "runtest", None))
     except Exception:
         pass
+    _PYTEST_TESTCALL_DISPATCH_CODES = frozenset(_PYTEST_TESTCALL_DISPATCH_CODES)
     try:
         import _pytest.unittest as _al_pu_rc
         _tcf_cls = getattr(_al_pu_rc, "TestCaseFunction", None)
@@ -1337,6 +1343,28 @@ def _install_recorder_hook(
         et = _REAL_TYPE(exc)
         return et is _REAL_ASSERTION_ERROR or (_REAL_PYTEST_FAILED is not None and et is _REAL_PYTEST_FAILED)
 
+    def _is_authentic_runner_catch_stack():
+        try:
+            cur = _REAL_GETFRAME(2)
+        except Exception:
+            return False
+        if cur is None:
+            return False
+        req_anc = makereport_ancestor_codes if _REAL_CALLINFO_TYPE is not None else sessionfinish_ancestor_codes
+        saw_required = not req_anc
+        hops = 0
+        while cur is not None and hops < 256:
+            hops += 1
+            if _REAL_TYPE(cur) is not _REAL_FRAME_TYPE:
+                return False
+            fc = _FRAME_CODE_GET(cur)
+            if _is_untrusted_code_obj(fc):
+                return False
+            if req_anc and fc in req_anc:
+                saw_required = True
+            cur = _FRAME_BACK_GET(cur)
+        return saw_required
+
     def _on_mon_raise(code, offset, exc):
         if _FINISHED[0]:
             return
@@ -1370,7 +1398,7 @@ def _install_recorder_hook(
             if st == "tainted":
                 return
             if st == "handled":
-                if code in _TRUSTED_RUNNER_CATCH_CODES:
+                if code in _TRUSTED_RUNNER_CATCH_CODES and _is_authentic_runner_catch_stack():
                     rec[1] = "runner_caught"
                     rec[4].clear()
                 elif rec[4] and _CTX_EXIT_CODES:
@@ -1396,7 +1424,7 @@ def _install_recorder_hook(
                     rec[1] = "tainted"
                 return
             if st == "runner_caught":
-                if code not in _TRUSTED_RUNNER_UNWIND_CODES:
+                if code not in _TRUSTED_RUNNER_UNWIND_CODES or not _is_authentic_runner_catch_stack():
                     rec[1] = "tainted"
                 return
             if st == "unwinding":
@@ -1404,7 +1432,7 @@ def _install_recorder_hook(
                 if (
                     0 <= offset < _REAL_LEN(raw_code)
                     and raw_code[offset] == _RAISE_VARARGS_OP
-                    and code not in _TRUSTED_RUNNER_CATCH_CODES
+                    and (code not in _TRUSTED_RUNNER_CATCH_CODES or not _is_authentic_runner_catch_stack())
                 ):
                     rec[1] = "tainted"
         except BaseException:
@@ -1420,9 +1448,19 @@ def _install_recorder_hook(
             if rec is None or rec[0] is not exc:
                 return
             if rec[1] == "unwinding":
-                if code in _TRUSTED_RUNNER_CATCH_CODES:
+                if code in _TRUSTED_RUNNER_CATCH_CODES and _is_authentic_runner_catch_stack():
                     rec[1] = "runner_caught"
                     rec[4].clear()
+                elif code in _SUBTEST_NATIVE_DISPATCH_CODES or code in _UNITTEST_TPE_CODES:
+                    rec[1] = "handled"
+                elif code in _UNITTEST_SUBTEST_CODES:
+                    if _REAL_LEN(rec[4]) < 64:
+                        rec[4].append(code)
+                        rec[1] = "handled"
+                    else:
+                        rec[1] = "tainted"
+                elif code in _TRUSTED_RUNNER_CATCH_CODES:
+                    rec[1] = "tainted"
                 elif code in _CTX_EXIT_CODES and rec[4]:
                     rec[1] = "handled"
                 else:
@@ -1838,8 +1876,18 @@ def _install_recorder_hook(
         globs = _raw_attr(fn, "__globals__", None)
         return (fn, code if _REAL_TYPE(code) is _REAL_CODE_TYPE else None, globs if _REAL_TYPE(globs) is _REAL_DICT else None)
 
+    class _FrozenFrameworkModule(_REAL_MODULE_TYPE):
+        def __setattr__(self, name, value):
+            raise PermissionError("assertledger: frozen framework module mutation denied")
+
+        def __delattr__(self, name):
+            raise PermissionError("assertledger: frozen framework module deletion denied")
+
+    _FROZEN_MODULE_TYPE = _FrozenFrameworkModule
     _FRAMEWORK_MOD_SNAPSHOT = []
     _FRAMEWORK_ATTR_SNAPSHOT = []
+    _FROZEN_MOD_SNAPSHOT = []
+    _FULL_MOD_GLOBALS_SNAPSHOT = []
 
     def _snap_target(container, is_cls, attr_names):
         if container is None:
@@ -1967,13 +2015,60 @@ def _install_recorder_hook(
         ("signal", "getsignal", "raise_signal", "pthread_kill", "pthread_sigmask", "alarm", "setitimer"),
         [],
     )
+    # Freeze critical execution/hook/reporting/assertion framework modules against runtime
+    # attribute/dict mutation (e.g. swapping `pluggy._callers.Result` or `pluggy._execution.Result`)
+    # and snapshot ALL of their module globals for integrity verification.
+    for _fmod_name in (
+        "pluggy._callers",
+        "pluggy._execution",
+        "pluggy._result",
+        "pluggy._hooks",
+        "pluggy._manager",
+        "_pytest.runner",
+        "_pytest.main",
+        "_pytest.reports",
+        "_pytest._code.code",
+        "_pytest.outcomes",
+        "_pytest.python",
+        "_pytest.unittest",
+        "_pytest.subtests",
+        "_pytest.raises",
+        "_pytest.python_api",
+        "unittest.case",
+        "unittest.async_case",
+        "unittest._log",
+    ):
+        _fmod = _REAL_DICT_GET(_al_sys.modules, _fmod_name, None)
+        if _fmod is None or _REAL_TYPE(_fmod) is not _REAL_MODULE_TYPE:
+            continue
+        _fdict = _REAL_OBJ_GETATTR(_fmod, "__dict__")
+        if _REAL_TYPE(_fdict) is _REAL_DICT:
+            _FULL_MOD_GLOBALS_SNAPSHOT.append((_fmod, _REAL_TUPLE(_fdict.items())))
+        try:
+            _fmod.__class__ = _FROZEN_MODULE_TYPE
+            _FROZEN_MOD_SNAPSHOT.append(_fmod)
+        except Exception:
+            pass
+
     _FRAMEWORK_MOD_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_MOD_SNAPSHOT)
     _FRAMEWORK_ATTR_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_ATTR_SNAPSHOT)
+    _FROZEN_MOD_SNAPSHOT = _REAL_TUPLE(_FROZEN_MOD_SNAPSHOT)
+    _FULL_MOD_GLOBALS_SNAPSHOT = _REAL_TUPLE(_FULL_MOD_GLOBALS_SNAPSHOT)
 
     def _verify_framework_integrity():
         for mod_name, orig_mod in _FRAMEWORK_MOD_SNAPSHOT:
             if _REAL_DICT_GET(_al_sys.modules, mod_name, None) is not orig_mod:
                 return False
+        for fmod in _FROZEN_MOD_SNAPSHOT:
+            if _REAL_TYPE(fmod) is not _FROZEN_MODULE_TYPE:
+                return False
+        for fmod, orig_items in _FULL_MOD_GLOBALS_SNAPSHOT:
+            cur_dict = _REAL_OBJ_GETATTR(fmod, "__dict__")
+            if _REAL_TYPE(cur_dict) is not _REAL_DICT or _REAL_LEN(cur_dict) != _REAL_LEN(orig_items):
+                return False
+            for gk, gv in orig_items:
+                if _REAL_DICT_GET(cur_dict, gk, _MISSING) is not gv:
+                    return False
         for container, is_cls, aname, orig_raw, orig_fn, orig_code, orig_globs in _FRAMEWORK_ATTR_SNAPSHOT:
             cur_raw = _raw_cls_attr(container, aname) if is_cls else _raw_attr(container, aname, _MISSING)
             if cur_raw is not orig_raw:
@@ -2272,6 +2367,22 @@ def _install_recorder_hook(
             return (None, "call", True)
         if not frames or has_dup_frame:
             return (None, "call", False)
+        # In real pytest, every genuine non-unittest test-body failure unwinds through pytest's
+        # `Function.runtest` / `pytest_pyfunc_call` dispatch (rejects tracebacks manufactured by
+        # calling `CallInfo.from_call(lambda: assert_false(), "call")` directly from candidate code).
+        if (
+            _REAL_CALLINFO_TYPE is not None
+            and not is_unittest_item
+            and not subtest_verified
+            and _PYTEST_TESTCALL_DISPATCH_CODES
+        ):
+            saw_pyfunc = False
+            for _fr_e in frames:
+                if _fr_e[4] in _PYTEST_TESTCALL_DISPATCH_CODES:
+                    saw_pyfunc = True
+                    break
+            if not saw_pyfunc:
+                return (None, "call", False)
         # The innermost Python frame MUST execute `RAISE_VARARGS` bytecode (rejects C-backed
         # staged-exception rethrows such as `assert asyncio_future.result()` where `tb_lasti`
         # points to `CALL` rather than `assert`'s `RAISE_VARARGS`).
@@ -2430,7 +2541,7 @@ def _install_recorder_hook(
             is_boot_trusted_plugin = (
                 plugin is not None
                 and (
-                    (_REAL_TYPE(plugin) is _REAL_MODULE_TYPE and _REAL_ID(plugin) in _TRUSTED_BOOTSTRAP_MOD_IDS)
+                    (_REAL_TYPE(plugin) in (_REAL_MODULE_TYPE, _FROZEN_MODULE_TYPE) and _REAL_ID(plugin) in _TRUSTED_BOOTSTRAP_MOD_IDS)
                     or _REAL_ID(_REAL_TYPE(plugin)) in _TRUSTED_BOOTSTRAP_TYPE_IDS
                 )
             )
@@ -7446,6 +7557,31 @@ if __name__ == "__main__":
             mon_set_events_attack.diagnostic
         );
         assert!(!mon_set_events_attack.attributed);
+
+        // 50. Frozen framework modules (`unittest.case`, `pluggy.*`, `_pytest.*`) MUST reject
+        //     attribute mutation (`setattr`) with `PermissionError`, AND calling a trusted
+        //     runner catch helper from inside candidate code MUST NOT mark an assertion as
+        //     `runner_caught`!
+        let frozen_mod_attack = run_case(
+            "frozen-framework-module-mutation",
+            ok_base,
+            concat!(
+                "import sys\n",
+                "def test_freeze():\n",
+                "    uc = sys.modules['unit' + 'test.case']\n",
+                "    setattr(uc, '_assertledger_probe', 1)\n",
+                "    assert False\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            frozen_mod_attack.outcome, "PROCESS_CRASH",
+            "mutating frozen framework module must raise PermissionError and fail closed: diag={:?}",
+            frozen_mod_attack.diagnostic
+        );
+        assert!(!frozen_mod_attack.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }

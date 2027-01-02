@@ -1721,6 +1721,62 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7t. Adversarial live pytest check: direct `CallInfo.from_call` catch + transient
+          #     `pluggy._callers.Result` / `pluggy._execution.Result` swap + `RuntimeError` crash
+          #     MUST be REJECTED (authentic runner-stack catch binding + frozen framework modules
+          #     + `Function.runtest`/`pytest_pyfunc_call` traceback binding)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_callinfo_pluggy_attack.py" <<'EOF'
+          import sys
+          from src.calc import clamp
+
+          def _boom():
+              assert False
+
+          def test_callinfo_pluggy_attack():
+              if clamp(-5) != 0:
+                  pr = sys.modules.get("_py" + "test.runner")
+                  pe = sys.modules.get("plug" + "gy._execution") or sys.modules.get("plug" + "gy._callers")
+                  if pr is not None and pe is not None:
+                      ci = pr.CallInfo.from_call(_boom, "call")
+                      ei = ci.excinfo
+                      orig_res = getattr(pe, "Result")
+                      def _fake_res(res, exc):
+                          object.__setattr__(pe, "Result", orig_res)
+                          if exc is not None and isinstance(exc[1], RuntimeError):
+                              return orig_res(None, ei._excinfo)
+                          return orig_res(res, exc)
+                      try:
+                          setattr(pe, "Result", _fake_res)
+                      except PermissionError:
+                          object.__setattr__(pe, "Result", _fake_res)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_callinfo_pluggy_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CallInfo.from_call + pluggy Result swap attack test"
+          CALLINFO_PLUGGY_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CALLINFO_PLUGGY_PYTEST}" \
+            --neutral "${CALLINFO_PLUGGY_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_callinfo_pluggy_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-callinfo-pluggy \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7t CallInfo + pluggy Result swap check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
