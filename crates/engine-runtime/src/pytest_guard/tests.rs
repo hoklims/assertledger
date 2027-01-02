@@ -121,6 +121,11 @@ fn callsite_accepts_genuine_pytest_and_unittest_assertions() {
     ));
     assert!(!source_site_is_python_assertion_for_path(
         src,
+        Some(Path::new("src/testimonial.py")),
+        6
+    ));
+    assert!(!source_site_is_python_assertion_for_path(
+        src,
         Some(Path::new("tests/conftest.py")),
         6
     ));
@@ -129,6 +134,40 @@ fn callsite_accepts_genuine_pytest_and_unittest_assertions() {
         Some(Path::new("app/service.py")),
         6
     ));
+}
+
+#[test]
+fn python_test_filename_and_path_alignment_accepts_root_tests_and_rejects_prod_modules() {
+    let src = "def test_basic():\n    assert 1 + 1 == 2\n";
+    for accepted in [
+        "test.py",
+        "Test.py",
+        "testCalculator.py",
+        "TestCalculator.py",
+        "test1.py",
+        "pkg/testCalculator.py",
+        "calc_test.py",
+        "tests/spec.py",
+    ] {
+        assert!(
+            is_python_test_path(Path::new(accepted)),
+            "expected test path accepted: {accepted}"
+        );
+        assert!(
+            source_site_is_python_assertion_for_path(src, Some(Path::new(accepted)), 2),
+            "expected assertion attributed for {accepted}"
+        );
+    }
+    assert!(is_python_test_filename(Path::new("test.py")));
+    assert!(is_python_test_filename(Path::new("testCalculator.py")));
+    assert!(is_python_test_filename(Path::new("TestCalculator.py")));
+    assert!(is_python_test_filename(Path::new("test1.py")));
+    assert!(!is_python_test_filename(Path::new("src/testimonial.py")));
+    assert!(!is_python_test_filename(Path::new("tests/helpers.py")));
+    assert!(!is_python_test_path(Path::new("src/testimonial.py")));
+    assert!(!is_python_test_path(Path::new("conftest.py")));
+    assert!(!is_python_test_path(Path::new("tests/__init__.py")));
+    assert!(!is_python_test_path(Path::new("setup.py")));
 }
 
 #[test]

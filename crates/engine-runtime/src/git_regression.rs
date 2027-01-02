@@ -1368,6 +1368,9 @@ pub fn validate_git_regression_test_paths(
         {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
+        if safe.ends_with(".py") && !crate::pytest_guard::is_python_test_path(Path::new(&safe)) {
+            return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+        }
         if !keys.insert(portable_path_key(&safe)?) {
             return Err("GIT_REGRESSION_TESTS_INVALID".to_string());
         }
@@ -3660,7 +3663,7 @@ async fn execute_git_regression_in_snapshot(
     let verify_opts = VerifyCampaignOptions {
         container_runtime_command: rt_cmd,
         container_transport: rt_transport,
-        vitest_dependency_root: if is_vitest || is_jest {
+        vitest_dependency_root: if is_vitest || is_jest || is_pytest {
             Some(inputs.repository.clone())
         } else {
             None
@@ -4455,5 +4458,36 @@ mod second {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_git_regression_test_paths_aligns_python_test_filenames() {
+        for accepted in [
+            "test.py",
+            "testCalculator.py",
+            "TestCalculator.py",
+            "test_calc.py",
+            "calc_test.py",
+            "tests/spec.py",
+        ] {
+            assert!(
+                validate_git_regression_test_paths(accepted, &[]).is_ok(),
+                "expected check --test to accept {accepted}"
+            );
+        }
+        for rejected in [
+            "src/calc.py",
+            "src/testimonial.py",
+            "conftest.py",
+            "tests/conftest.py",
+            "tests/__init__.py",
+            "setup.py",
+        ] {
+            assert_eq!(
+                validate_git_regression_test_paths(rejected, &[]).unwrap_err(),
+                "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED",
+                "expected check --test to reject {rejected}"
+            );
+        }
     }
 }

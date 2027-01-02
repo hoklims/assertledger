@@ -35,6 +35,7 @@
 
 use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
 use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
+pub use crate::pytest_guard::{is_python_test_filename, is_python_test_path};
 use crate::pytest_guard::{
     source_site_is_python_assertion_for_path, workspace_shadows_python_assertion_api,
 };
@@ -3333,6 +3334,7 @@ def _install_recorder_hook(
 
 def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_fd, trusted_framework_dirs):
     import builtins as _al_builtins
+    import operator as _al_operator
     import os as _al_os
     import posixpath as _al_posixpath
     import signal as _al_signal
@@ -3347,16 +3349,35 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     _REAL_INT = _al_builtins.int
     _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_STR = _al_builtins.str
+    _REAL_BYTES = _al_builtins.bytes
+    _REAL_LEN = _al_builtins.len
     _REAL_CODE_TYPE = _al_types.CodeType
+    _REAL_FRAME_TYPE = _al_types.FrameType
+    _FRAME_CODE_GET = _REAL_FRAME_TYPE.f_code.__get__
+    _FRAME_LOCALS_GET = _REAL_FRAME_TYPE.f_locals.__get__
+    _FRAME_LOCALS_TYPE = _REAL_TYPE(_al_sys._getframe(0).f_locals)
+    _FRAME_LOCALS_GET_KEY = _FRAME_LOCALS_TYPE.get
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_GET_IDENT = _al_threading.get_ident
+    _REAL_OPERATOR_INDEX = _al_operator.index
     _REAL_OS_GETCWD = _al_os.getcwd
     _REAL_OS_FSDECODE = _al_os.fsdecode
+    _REAL_OS_READLINK = getattr(_al_os, "readlink", None)
     _REAL_OS_PATH_REALPATH = _al_os.path.realpath
     _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
     _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
     _OS_SEP = _al_os.sep
     _IS_POSIX = _al_os.name == "posix"
+    _IS_LINUX = _al_sys.platform.startswith("linux")
+    _IS_DARWIN = _al_sys.platform == "darwin"
+    _REAL_FCNTL_G = None
+    if _IS_DARWIN:
+        try:
+            import fcntl as _al_fcntl_g
+            _REAL_FCNTL_G = _al_fcntl_g.fcntl
+        except Exception:
+            _REAL_FCNTL_G = None
+    _MISSING_G = object()
     _SELF_PID = _al_os.getpid()
     _SIGMASK_FN = getattr(_al_signal, "pthread_sigmask", None)
     _SIG_BLOCK = getattr(_al_signal, "SIG_BLOCK", None)
@@ -3528,6 +3549,110 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                 return True
         return False
 
+    def _resolve_dirfd(fd_int):
+        if not _IS_POSIX or fd_int < 0:
+            return None
+        if fd_int >= 900 or (direct_fd is not None and fd_int == direct_fd):
+            return None
+        if _IS_LINUX and _REAL_OS_READLINK is not None:
+            try:
+                target = _REAL_OS_READLINK(f"/proc/self/fd/{fd_int}")
+            except Exception:
+                return None
+            if (
+                _REAL_TYPE(target) is not _REAL_STR
+                or not target.startswith("/")
+                or target.endswith(" (deleted)")
+            ):
+                return None
+            return target
+        if _IS_DARWIN and _REAL_FCNTL_G is not None:
+            try:
+                buf = bytearray(1024)
+                _REAL_FCNTL_G(fd_int, 50, buf)
+                raw = _REAL_BYTES(buf).split(b"\x00", 1)[0]
+                target = _REAL_OS_FSDECODE(raw)
+            except Exception:
+                return None
+            if _REAL_TYPE(target) is not _REAL_STR or not target.startswith("/"):
+                return None
+            return target
+        return None
+
+    def _is_blocked_dirfd_path(raw_path, fd_int):
+        if fd_int >= 900 or (direct_fd is not None and fd_int == direct_fd):
+            return True
+        base_dir = _resolve_dirfd(fd_int)
+        if base_dir is None:
+            return True
+        if _is_blocked_norm(_clean_norm(base_dir)):
+            return True
+        try:
+            p_str = _REAL_OS_FSDECODE(raw_path)
+        except Exception:
+            return True
+        if p_str.startswith("/"):
+            return _is_blocked_path(p_str)
+        joined = ("" if base_dir == "/" else base_dir.rstrip("/")) + "/" + p_str
+        return _is_blocked_path(joined)
+
+    def _is_blocked_maybe_dirfd(raw_path, raw_dir_fd):
+        if raw_dir_fd is None:
+            return _is_blocked_path(raw_path)
+        if _is_int_like(raw_dir_fd):
+            fd_int = _REAL_INT_NEW(raw_dir_fd)
+            if fd_int < 0:
+                return _is_blocked_path(raw_path)
+            return _is_blocked_dirfd_path(raw_path, fd_int)
+        return True
+
+    _ORIG_POSIX_OPEN = None
+    _SAFE_OS_OPEN_CODE = None
+    if _IS_POSIX:
+        _ORIG_POSIX_OPEN = _al_os.open
+
+        def _safe_os_open(path, flags, mode=0o777, *, dir_fd=None):
+            if _REAL_TYPE(path) is not _REAL_BYTES:
+                path = _REAL_OS_FSDECODE(path)
+            flags = _REAL_INT(_REAL_OPERATOR_INDEX(flags))
+            mode = _REAL_INT(_REAL_OPERATOR_INDEX(mode))
+            if dir_fd is not None:
+                dir_fd = _REAL_INT(_REAL_OPERATOR_INDEX(dir_fd))
+            return _ORIG_POSIX_OPEN(path, flags, mode, dir_fd=dir_fd)
+
+        _safe_os_open.__name__ = "open"
+        _safe_os_open.__qualname__ = "open"
+        _safe_os_open.__module__ = _al_os.name
+        _SAFE_OS_OPEN_CODE = _safe_os_open.__code__
+        _al_os.open = _safe_os_open
+        try:
+            import posix as _al_posix_g
+            _al_posix_g.open = _safe_os_open
+        except Exception:
+            pass
+        for _sup_name in (
+            "supports_dir_fd",
+            "supports_fd",
+            "supports_follow_symlinks",
+            "supports_effective_ids",
+        ):
+            _sup_set = getattr(_al_os, _sup_name, None)
+            if isinstance(_sup_set, set) and _ORIG_POSIX_OPEN in _sup_set:
+                _sup_set.discard(_ORIG_POSIX_OPEN)
+                _sup_set.add(_safe_os_open)
+        for _mod_g in list(_al_sys.modules.values()):
+            if _mod_g is None:
+                continue
+            _md_g = getattr(_mod_g, "__dict__", None)
+            if not isinstance(_md_g, dict):
+                continue
+            for _mk, _mv in list(_md_g.items()):
+                if _mv is _ORIG_POSIX_OPEN:
+                    try:
+                        _md_g[_mk] = _safe_os_open
+                    except Exception:
+                        pass
+
     _UNCONDITIONAL_DENY_EVENTS = frozenset((
         "gc.get_objects",
         "gc.get_referents",
@@ -3558,6 +3683,8 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         "os.link",
         "os.chmod",
         "os.truncate",
+        "os.mkdir",
+        "os.rmdir",
     ))
     _trusted_compile_codes = set()
     _trusted_exec_codes = set()
@@ -3610,7 +3737,18 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         _UNCONDITIONAL_DENY_EVENTS
         | _POSIX_CTYPES_EVENTS
         | _FS_MUTATION_EVENTS
-        | frozenset(("open", "compile", "exec", "code.__new__", "sys._getframe", "os.kill", "os.killpg", "import"))
+        | frozenset((
+            "open",
+            "os.listdir",
+            "os.scandir",
+            "compile",
+            "exec",
+            "code.__new__",
+            "sys._getframe",
+            "os.kill",
+            "os.killpg",
+            "import",
+        ))
     )
 
     import gc as _al_gc_g
@@ -3650,13 +3788,82 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                         if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
                             raise PermissionError("assertledger: direct access to protected descriptor denied")
                         return
+                    if _IS_POSIX and _REAL_LEN(args) >= 2 and args[1] is None:
+                        _getframe_tids.add(tid)
+                        try:
+                            caller = _REAL_GETFRAME(1)
+                        finally:
+                            _getframe_tids.discard(tid)
+                        if caller is None or _FRAME_CODE_GET(caller) is not _SAFE_OS_OPEN_CODE:
+                            raise PermissionError("assertledger: direct raw os.open bypass denied")
+                        fl = _FRAME_LOCALS_GET(caller)
+                        if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+                            raise PermissionError("assertledger: os.open frame inspection failed")
+                        if _FRAME_LOCALS_GET_KEY(fl, "_ORIG_POSIX_OPEN", None) is not _ORIG_POSIX_OPEN:
+                            raise PermissionError("assertledger: os.open wrapper tampered")
+                        p_arg = _FRAME_LOCALS_GET_KEY(fl, "path", None)
+                        f_arg = _FRAME_LOCALS_GET_KEY(fl, "flags", None)
+                        m_arg = _FRAME_LOCALS_GET_KEY(fl, "mode", None)
+                        d_arg = _FRAME_LOCALS_GET_KEY(fl, "dir_fd", _MISSING_G)
+                        if (
+                            _REAL_TYPE(p_arg) not in (_REAL_STR, _REAL_BYTES)
+                            or p_arg != target
+                            or _REAL_TYPE(f_arg) is not _REAL_INT
+                            or _REAL_TYPE(m_arg) is not _REAL_INT
+                            or (d_arg is not None and _REAL_TYPE(d_arg) is not _REAL_INT)
+                        ):
+                            raise PermissionError("assertledger: os.open argument validation failed")
+                        if _is_blocked_maybe_dirfd(p_arg, d_arg):
+                            raise PermissionError("assertledger: access to protected path via dir_fd denied")
+                        return
                     if _is_blocked_path(target):
                         raise PermissionError("assertledger: access to protected path denied")
                 return
+            if event in ("os.listdir", "os.scandir"):
+                if args:
+                    ls_target = "." if args[0] is None else args[0]
+                    if _is_int_like(ls_target):
+                        fd_num = _REAL_INT_NEW(ls_target)
+                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                            raise PermissionError("assertledger: directory listing on protected descriptor denied")
+                        if _IS_POSIX and fd_num >= 0:
+                            base_dir = _resolve_dirfd(fd_num)
+                            if base_dir is None or _is_blocked_norm(_clean_norm(base_dir)):
+                                raise PermissionError("assertledger: directory listing on protected descriptor denied")
+                    elif _is_blocked_path(ls_target):
+                        raise PermissionError("assertledger: directory listing on protected path denied")
+                return
             if event in _FS_MUTATION_EVENTS:
-                for arg in args:
-                    if _is_blocked_path(arg):
+                nargs = _REAL_LEN(args)
+                if event in ("os.remove", "os.unlink", "os.rmdir"):
+                    if nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[1] if nargs > 1 else None):
                         raise PermissionError("assertledger: mutation of protected path denied")
+                elif event in ("os.mkdir", "os.chmod"):
+                    if nargs >= 1:
+                        if _is_int_like(args[0]):
+                            fd_num = _REAL_INT_NEW(args[0])
+                            if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                                raise PermissionError("assertledger: mutation of protected descriptor denied")
+                        elif _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None):
+                            raise PermissionError("assertledger: mutation of protected path denied")
+                elif event == "os.symlink":
+                    if (nargs >= 1 and _is_blocked_path(args[0])) or (
+                        nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[2] if nargs > 2 else None)
+                    ):
+                        raise PermissionError("assertledger: mutation of protected path denied")
+                elif event in ("os.rename", "os.link"):
+                    if (nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None)) or (
+                        nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[3] if nargs > 3 else None)
+                    ):
+                        raise PermissionError("assertledger: mutation of protected path denied")
+                elif event == "os.truncate":
+                    if nargs >= 1:
+                        if _is_int_like(args[0]):
+                            fd_num = _REAL_INT_NEW(args[0])
+                            if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                                raise PermissionError("assertledger: truncation of protected descriptor denied")
+                        elif _is_blocked_path(args[0]):
+                            raise PermissionError("assertledger: mutation of protected path denied")
                 return
             if event == "compile":
                 _getframe_tids.add(tid)
@@ -3812,6 +4019,7 @@ def _bootstrap():
     import hmac as _al_pre_hmac
     import json as _al_pre_json
     import opcode as _al_pre_opcode
+    import operator as _al_pre_operator
     import pathlib as _al_pre_pathlib
     import posixpath as _al_pre_posixpath
     import runpy as _al_pre_runpy
@@ -3835,6 +4043,7 @@ def _bootstrap():
         ("hmac", _al_pre_hmac),
         ("json", _al_pre_json),
         ("opcode", _al_pre_opcode),
+        ("operator", _al_pre_operator),
         ("pathlib", _al_pre_pathlib),
         ("posixpath", _al_pre_posixpath),
         ("runpy", _al_pre_runpy),
@@ -4472,6 +4681,7 @@ pub struct PytestVerifyConfig<'a> {
 #[derive(Clone)]
 pub struct PytestRunContext<'a> {
     pub workspace: &'a Path,
+    pub repo_root: Option<&'a Path>,
     pub run_dir: &'a Path,
     pub env_map: &'a IndexMap<String, String>,
     pub timeout_ms: u64,
@@ -4814,6 +5024,196 @@ fn prepend_pythonpath(plugin_dir: &str, existing: Option<&str>, sep: char) -> St
     }
 }
 
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        cur = parent;
+    }
+}
+
+fn clean_abs_path_string(path: &Path) -> String {
+    use std::path::Component;
+    let raw = path.to_string_lossy();
+    let stripped = strip_windows_verbatim_prefix(&raw);
+    let mut prefix = String::new();
+    let mut has_root = false;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Prefix(p) => prefix = p.as_os_str().to_string_lossy().replace('\\', "/"),
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = parts.pop();
+            }
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+        }
+    }
+    let joined = parts.join("/");
+    if !prefix.is_empty() {
+        if joined.is_empty() {
+            if has_root {
+                format!("{prefix}/")
+            } else {
+                prefix
+            }
+        } else if has_root {
+            format!("{prefix}/{joined}")
+        } else {
+            format!("{prefix}{joined}")
+        }
+    } else if has_root {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+fn is_python_env_or_site_packages_path(clean_slash: &str) -> bool {
+    let lower = clean_slash.to_ascii_lowercase();
+    lower
+        .split('/')
+        .any(|seg| matches!(seg, ".venv" | "venv" | "site-packages" | "dist-packages"))
+}
+
+fn strip_repo_prefix<'a>(
+    entry_clean: &'a str,
+    repo_clean: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    let repo_trimmed = repo_clean.trim_end_matches('/');
+    if repo_trimmed.is_empty() {
+        return None;
+    }
+    if case_insensitive {
+        let entry_low = entry_clean.to_ascii_lowercase();
+        let repo_low = repo_trimmed.to_ascii_lowercase();
+        if entry_low == repo_low {
+            return Some("");
+        }
+        let prefix = format!("{repo_low}/");
+        if entry_low.starts_with(&prefix) {
+            return entry_clean.get(prefix.len()..);
+        }
+        return None;
+    }
+    if entry_clean == repo_trimmed {
+        return Some("");
+    }
+    let prefix = format!("{repo_trimmed}/");
+    entry_clean.strip_prefix(&prefix)
+}
+
+fn normalize_relative_pythonpath_entry(raw: &str) -> Result<Option<PathBuf>, String> {
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg),
+            Component::ParentDir => {
+                if parts.pop().is_none() {
+                    return Err("PYTEST_PYTHONPATH_TRAVERSAL_FORBIDDEN".to_string());
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("PYTEST_PYTHONPATH_TRAVERSAL_FORBIDDEN".to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(parts.into_iter().collect()))
+}
+
+fn rebase_single_pythonpath_entry(
+    trimmed: &str,
+    repo_forms: &[(String, String)],
+    canonical_workspace: &Path,
+    case_insensitive: bool,
+) -> Result<Option<String>, String> {
+    let entry_path = Path::new(trimmed);
+    if !entry_path.is_absolute() && !entry_path.has_root() {
+        return Ok(normalize_relative_pythonpath_entry(trimmed)?
+            .map(|rel| canonical_workspace.join(rel).to_string_lossy().into_owned()));
+    }
+    let raw_clean = clean_abs_path_string(entry_path);
+    let canon_clean = clean_abs_path_string(&canonicalize_best_effort(entry_path));
+    if is_python_env_or_site_packages_path(&raw_clean)
+        || is_python_env_or_site_packages_path(&canon_clean)
+    {
+        return Ok(Some(trimmed.to_string()));
+    }
+    for (raw_repo, canon_repo) in repo_forms {
+        let rel = strip_repo_prefix(&canon_clean, canon_repo, case_insensitive)
+            .or_else(|| strip_repo_prefix(&raw_clean, raw_repo, case_insensitive));
+        if let Some(rel_suffix) = rel {
+            let rebased = if rel_suffix.is_empty() {
+                canonical_workspace.to_path_buf()
+            } else {
+                canonical_workspace.join(rel_suffix)
+            };
+            return Ok(Some(rebased.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn rebase_pythonpath_for_workspace(
+    existing: Option<&str>,
+    repo_root: Option<&Path>,
+    canonical_workspace: &Path,
+    sep: char,
+) -> Result<Option<String>, String> {
+    let Some(raw) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let mut repo_forms = Vec::new();
+    if let Some(rr) = repo_root {
+        let raw_repo = clean_abs_path_string(rr);
+        let canon_repo = clean_abs_path_string(&canonicalize_best_effort(rr));
+        repo_forms.push((raw_repo, canon_repo));
+    }
+    let case_insensitive = cfg!(windows);
+    let mut out: Vec<String> = Vec::new();
+    for part in raw.split(sep) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        if let Some(mapped) = rebase_single_pythonpath_entry(
+            trimmed,
+            &repo_forms,
+            canonical_workspace,
+            case_insensitive,
+        )? && !out.contains(&mapped)
+        {
+            out.push(mapped);
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(out.join(&sep.to_string())))
+    }
+}
+
 fn pytest_outcome_from_process(
     outcome: &str,
     proc_res: &ProcessResult,
@@ -5139,7 +5539,13 @@ async fn run_pytest_locally(
     let mut env = ctx.env_map.clone();
     let sep = if cfg!(windows) { ';' } else { ':' };
     let existing_pypath = env.get("PYTHONPATH").map(String::as_str);
-    let next_pypath = prepend_pythonpath(&plugin_dir.to_string_lossy(), existing_pypath, sep);
+    let rebased_pypath =
+        rebase_pythonpath_for_workspace(existing_pypath, ctx.repo_root, canonical_workspace, sep)?;
+    let next_pypath = prepend_pythonpath(
+        &plugin_dir.to_string_lossy(),
+        rebased_pypath.as_deref(),
+        sep,
+    );
     env.insert("PYTHONPATH".to_string(), next_pypath);
     env.insert(
         "ASSERTLEDGER_PYTEST_META_FILE".to_string(),
@@ -5296,6 +5702,7 @@ fn authenticate_candidate_failure(
     file_key: &str,
     failure: &PytestFailedCase,
     assertion_api_shadowed: bool,
+    cand_rel_paths: &[String],
     cand_keys: &HashSet<String>,
     cand_sources: &HashMap<String, String>,
 ) -> Result<(), String> {
@@ -5327,13 +5734,26 @@ fn authenticate_candidate_failure(
             frame.file
         ));
     }
+    let resolved_path = cand_rel_paths
+        .iter()
+        .map(|p| p.replace('\\', "/"))
+        .find(|p| p.trim_start_matches("./") == frame.file)
+        .or_else(|| {
+            cand_rel_paths
+                .iter()
+                .map(|p| p.replace('\\', "/"))
+                .find(|p| p.trim_start_matches("./").eq_ignore_ascii_case(&frame.file))
+        });
+    let check_path = resolved_path
+        .as_deref()
+        .map_or(frame.file.as_str(), |p| p.trim_start_matches("./"));
     let is_valid_site = cand_sources.get(&frame.file).is_some_and(|src| {
-        source_site_is_python_assertion_for_path(src, Some(Path::new(&frame.file)), frame.line)
+        source_site_is_python_assertion_for_path(src, Some(Path::new(check_path)), frame.line)
     });
     if !is_valid_site {
         return Err(format!(
             "candidate '{file_key}': traceback site {}:{} is not a genuine Python assertion",
-            frame.file, frame.line
+            check_path, frame.line
         ));
     }
     Ok(())
@@ -5432,6 +5852,7 @@ fn tally_pytest_meta(inputs: &PytestClassifyInputs<'_>) -> PytestTally {
                     file_key,
                     f,
                     assertion_api_shadowed,
+                    inputs.cand_rel_paths,
                     inputs.cand_keys,
                     inputs.cand_sources,
                 ) {
@@ -6290,6 +6711,7 @@ if __name__ == "__main__":
                 })];
                 let ctx = PytestRunContext {
                     workspace: &ws,
+                    repo_root: None,
                     run_dir: &run_dir,
                     env_map: &env,
                     timeout_ms,
@@ -6527,6 +6949,7 @@ if __name__ == "__main__":
             true,
             &PytestRunContext {
                 workspace: &prod_ws,
+                repo_root: None,
                 run_dir: &prod_run,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -6616,6 +7039,7 @@ if __name__ == "__main__":
             true,
             &PytestRunContext {
                 workspace: &audit_ws,
+                repo_root: None,
                 run_dir: &audit_run,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -7024,6 +7448,7 @@ if __name__ == "__main__":
             })];
             let ctx = PytestRunContext {
                 workspace: &nested_ws,
+                repo_root: None,
                 run_dir: &nested_run,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -7203,6 +7628,7 @@ if __name__ == "__main__":
             })];
             let ctx = PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -7324,6 +7750,7 @@ if __name__ == "__main__":
             })];
             let ctx = PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -7392,6 +7819,7 @@ if __name__ == "__main__":
             })];
             let ctx = PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &env,
                 timeout_ms: 10_000,
@@ -7444,6 +7872,7 @@ if __name__ == "__main__":
             })];
             let ctx = PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &src_env,
                 timeout_ms: 10_000,
@@ -7629,6 +8058,7 @@ if __name__ == "__main__":
                 };
                 let ctx = PytestRunContext {
                     workspace: &ws,
+                    repo_root: None,
                     run_dir: &direct_run_dir,
                     env_map: &env,
                     timeout_ms: 10_000,
@@ -7757,6 +8187,249 @@ if __name__ == "__main__":
             gc_cb_attack.diagnostic
         );
         assert!(!gc_cb_attack.attributed);
+
+        // 52. POSIX `dir_fd` open bypass (`os.open(parent)` + `os.open("pytest-out/...", dir_fd=fd)`,
+        //     `os.open("/proc")` + `os.open("self/mem", dir_fd=procfd)`, and
+        //     `_imp.create_builtin(ModuleSpec("posix", None)).open(...)`) MUST ALL raise
+        //     `PermissionError` and fail closed!
+        {
+            let case_dir = root.join("dirfd-protected-open");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("src/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let cand_src = format!(
+                concat!(
+                    "import _imp\n",
+                    "import importlib.machinery\n",
+                    "import os\n",
+                    "import sys\n",
+                    "from src.calc import clamp\n",
+                    "def test_dirfd_blocked():\n",
+                    "    if os.name == 'posix':\n",
+                    "        parent_fd = os.open({:?}, os.O_RDONLY)\n",
+                    "        try:\n",
+                    "            blocked_out = False\n",
+                    "            try:\n",
+                    "                f = os.open('pytest-out/pytest-meta.json', os.O_RDONLY, dir_fd=parent_fd)\n",
+                    "                os.close(f)\n",
+                    "            except PermissionError:\n",
+                    "                blocked_out = True\n",
+                    "            assert blocked_out\n",
+                    "            fresh = _imp.create_builtin(importlib.machinery.ModuleSpec('posix', None))\n",
+                    "            blocked_raw = False\n",
+                    "            try:\n",
+                    "                f = fresh.open('pytest-out/pytest-meta.json', os.O_RDONLY, dir_fd=parent_fd)\n",
+                    "                os.close(f)\n",
+                    "            except PermissionError:\n",
+                    "                blocked_raw = True\n",
+                    "            assert blocked_raw\n",
+                    "        finally:\n",
+                    "            os.close(parent_fd)\n",
+                    "        if sys.platform.startswith('linux'):\n",
+                    "            procfd = os.open('/proc', os.O_RDONLY)\n",
+                    "            try:\n",
+                    "                blocked_mem = False\n",
+                    "                try:\n",
+                    "                    f = os.open('self/mem', os.O_RDONLY, dir_fd=procfd)\n",
+                    "                    os.close(f)\n",
+                    "                except PermissionError:\n",
+                    "                    blocked_mem = True\n",
+                    "                assert blocked_mem\n",
+                    "                blocked_raw_mem = False\n",
+                    "                try:\n",
+                    "                    f = fresh.open('self/mem', os.O_RDONLY, dir_fd=procfd)\n",
+                    "                    os.close(f)\n",
+                    "                except PermissionError:\n",
+                    "                    blocked_raw_mem = True\n",
+                    "                assert blocked_raw_mem\n",
+                    "            finally:\n",
+                    "                os.close(procfd)\n",
+                    "    assert clamp(-5) == 0\n",
+                ),
+                run_dir.to_string_lossy()
+            );
+            std::fs::write(ws.join("tests/test_regression.py"), &cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                repo_root: None,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "dir_fd protected opens & create_builtin('posix') bypass must raise PermissionError: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
+
+        // 53. Trusted-local absolute `PYTHONPATH=/checkout/src` pointing to a FIXED original
+        //     repository checkout MUST be rebased into the staged disposable `workspace/src`
+        //     so the revision-specific buggy overlay is actually executed!
+        {
+            let case_dir = root.join("pythonpath-rebase-repo-local");
+            let orig_repo = case_dir.join("checkout");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(orig_repo.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            // Original live checkout has FIXED clamp (`max(0, x)`), while staged target
+            // workspace has BUGGY clamp (`x`). Without rebasing, `from calc import clamp`
+            // would silently import the fixed checkout module and falsely PASS!
+            std::fs::write(
+                orig_repo.join("src/calc.py"),
+                "def clamp(x):\n    return max(0, x)\n",
+            )
+            .unwrap();
+            std::fs::write(ws.join("src/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let cand_src =
+                "from calc import clamp\ndef test_rebased_src():\n    assert clamp(-5) == 0\n";
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let mut rebased_env = env.clone();
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let existing = rebased_env.get("PYTHONPATH").cloned().unwrap_or_default();
+            rebased_env.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{existing}", orig_repo.join("src").to_string_lossy()),
+            );
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                repo_root: Some(&orig_repo),
+                run_dir: &run_dir,
+                env_map: &rebased_env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "absolute repo-local PYTHONPATH must rebase into staged workspace/src: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
+
+        // 54. Accepted root-level Python test filenames (`test.py` and `testCalculator.py`
+        //     outside `tests/`) MUST attribute genuine assertions cleanly as ASSERTION_FAILURE!
+        for root_test_name in ["test.py", "testCalculator.py"] {
+            let case_dir = root.join(format!("root-filename-{root_test_name}"));
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("src/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let cand_src =
+                "from src.calc import clamp\ndef test_root_name():\n    assert clamp(-5) == 0\n";
+            std::fs::write(ws.join(root_test_name), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": root_test_name,
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                repo_root: None,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "root-level {root_test_name} genuine assertion must attribute: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebase_pythonpath_for_workspace_rebases_repo_entries_preserves_venv_and_rejects_traversal() {
+        let root = temp_test_dir("pypath-rebase-unit");
+        let repo = root.join("checkout");
+        let ws = root.join("staged-ws");
+        let ext = root.join("external-libs");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".venv/lib/site-packages")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let venv_site = repo.join(".venv/lib/site-packages");
+        let raw = format!(
+            "{repo_src}{sep}{venv}{sep}{ext_lib}{sep}packages/core{sep}.",
+            repo_src = repo.join("src").to_string_lossy(),
+            venv = venv_site.to_string_lossy(),
+            ext_lib = ext.to_string_lossy(),
+        );
+        let rebased = rebase_pythonpath_for_workspace(Some(&raw), Some(&repo), &ws, sep)
+            .expect("valid PYTHONPATH must rebase")
+            .expect("non-empty rebased PYTHONPATH");
+        let parts: Vec<&str> = rebased.split(sep).collect();
+        assert_eq!(parts.len(), 4, "got parts={parts:?}");
+        assert_eq!(
+            parts.first().copied(),
+            Some(ws.join("src").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            parts.get(1).copied(),
+            Some(venv_site.to_string_lossy().as_ref())
+        );
+        assert_eq!(parts.get(2).copied(), Some(ext.to_string_lossy().as_ref()));
+        assert_eq!(
+            parts.get(3).copied(),
+            Some(ws.join("packages").join("core").to_string_lossy().as_ref())
+        );
+
+        let err = rebase_pythonpath_for_workspace(Some("../escape"), Some(&repo), &ws, sep)
+            .expect_err("parent traversal in PYTHONPATH must fail closed");
+        assert_eq!(err, "PYTEST_PYTHONPATH_TRAVERSAL_FORBIDDEN");
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -7990,6 +8663,7 @@ raise SystemExit(0)
             true,
             &PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &empty_env,
                 timeout_ms: 15_000,
@@ -8029,6 +8703,7 @@ raise SystemExit(0)
             true,
             &PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &empty_env,
                 timeout_ms: 15_000,
@@ -8064,6 +8739,7 @@ raise SystemExit(0)
             true,
             &PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &empty_env,
                 timeout_ms: 15_000,
@@ -8096,6 +8772,7 @@ raise SystemExit(0)
             true,
             &PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &empty_env,
                 timeout_ms: 15_000,
@@ -8121,6 +8798,7 @@ raise SystemExit(0)
             true,
             &PytestRunContext {
                 workspace: &ws,
+                repo_root: None,
                 run_dir: &run_dir,
                 env_map: &empty_env,
                 timeout_ms: 15_000,

@@ -79,6 +79,8 @@ const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
     "types",
     "gc",
     "functools",
+    "operator",
+    "posix",
 ];
 
 fn normalize_rel_key(raw: &str) -> String {

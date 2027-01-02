@@ -2888,6 +2888,7 @@ async fn execute_single_observation(
             };
             let ctx = PytestRunContext {
                 workspace,
+                repo_root: Some(repo_root),
                 run_dir,
                 env_map,
                 timeout_ms,

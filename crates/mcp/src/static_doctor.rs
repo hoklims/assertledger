@@ -299,10 +299,7 @@ fn is_js_ts_test_source(file: &str) -> bool {
         return false;
     };
     if ext == "py" {
-        if matches!(base, "conftest.py" | "__init__.py" | "setup.py") {
-            return false;
-        }
-        return stem.starts_with("test");
+        return init_python_test_source(file) && !base.to_ascii_lowercase().ends_with("_test.py");
     }
     if !is_js_ts_ext(ext) {
         return false;
@@ -311,14 +308,7 @@ fn is_js_ts_test_source(file: &str) -> bool {
 }
 
 fn init_python_test_source(file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
-    if matches!(base, "conftest.py" | "__init__.py" | "setup.py") {
-        return false;
-    }
-    let Some(stem) = base.strip_suffix(".py") else {
-        return false;
-    };
-    stem.starts_with("test") || stem.ends_with("_test")
+    assertledger_engine_runtime::pytest_verify::is_python_test_filename(Path::new(file))
 }
 
 fn init_node_test_source(file: &str) -> bool {
@@ -351,14 +341,7 @@ fn is_v5_jsx_test_source(file: &str) -> bool {
 }
 
 fn is_v5_py_test_source(file: &str) -> bool {
-    let base = file.rsplit('/').next().unwrap_or(file);
-    if matches!(base, "conftest.py" | "__init__.py" | "setup.py") {
-        return false;
-    }
-    let Some(stem) = base.strip_suffix(".py") else {
-        return false;
-    };
-    stem.ends_with("_test")
+    init_python_test_source(file)
 }
 
 fn init_jest_test_source(file: &str) -> bool {
@@ -1066,9 +1049,7 @@ fn collect_file_framework_facts(
             if specs.iter().any(|s| s == "bun:test") {
                 record_fw("bun:test", file);
             }
-        } else if base_lower.ends_with(".py")
-            && (base_lower.starts_with("test") || base_lower.ends_with("_test.py"))
-        {
+        } else if init_python_test_source(file) {
             record_fw("pytest", file);
         }
     }
@@ -2241,6 +2222,21 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            py_repo.join("src/testimonial.py"),
+            "def quote() -> str:\n    return 'not a test'\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("test.py"),
+            "from src.calc import clamp\ndef test_root():\n    assert clamp(0) == 0\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("testCalculator.py"),
+            "from src.calc import clamp\ndef test_camel():\n    assert clamp(1) == 1\n",
+        )
+        .unwrap();
+        fs::write(
             py_repo.join("tests/test_calc.py"),
             "from src.calc import clamp\ndef test_clamp():\n    assert clamp(-5) == 0\n",
         )
@@ -2297,7 +2293,12 @@ mod tests {
         );
         assert_eq!(
             cfg_val["adapter"]["baseTestFiles"],
-            json!(["tests/calc_test.py", "tests/test_calc.py"])
+            json!([
+                "test.py",
+                "testCalculator.py",
+                "tests/calc_test.py",
+                "tests/test_calc.py"
+            ])
         );
 
         // Mixed-language repo (bun:test + pytest) MUST stay fail-closed CONFLICT.

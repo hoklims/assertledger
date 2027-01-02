@@ -62,11 +62,47 @@ pub(crate) const UNITTEST_ASSERT_METHODS: &[&str] = &[
     "assert_",
 ];
 
+/// Returns `true` when `path` has a Python test module filename (`.py`, NOT `conftest.py`,
+/// `__init__.py`, or `setup.py`, and matching `test.py`, `test_*.py`, `*_test.py`, or
+/// CamelCase/numeric `test[A-Z0-9]*.py` / `Test[A-Z0-9]*.py` such as `testCalculator.py`).
+/// Rejects ordinary production modules such as `src/calc.py` or `src/testimonial.py` and
+/// helper modules such as `tests/helpers.py`.
+pub fn is_python_test_filename(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let Some(orig_name) = raw.rsplit('/').next() else {
+        return false;
+    };
+    let lower_name = orig_name.to_ascii_lowercase();
+    let Some(lower_stem) = lower_name.strip_suffix(".py") else {
+        return false;
+    };
+    if matches!(
+        lower_name.as_str(),
+        "conftest.py" | "__init__.py" | "setup.py"
+    ) {
+        return false;
+    }
+    if lower_stem == "test" || lower_stem.starts_with("test_") || lower_stem.ends_with("_test") {
+        return true;
+    }
+    let orig_stem = orig_name
+        .get(..orig_name.len().saturating_sub(3))
+        .unwrap_or("");
+    orig_stem
+        .strip_prefix("test")
+        .or_else(|| orig_stem.strip_prefix("Test"))
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
 /// Returns `true` when `path` is a candidate Python test file (`.py`, NOT `conftest.py`,
-/// NOT `__init__.py`, and either matching `test_*.py` / `*_test.py` or located under a
-/// standard test directory segment such as `tests/` or `test/`).
-/// Production files (e.g. `src/calc.py`, `app/service.py`) return `false`.
-pub(crate) fn is_python_test_path(path: &Path) -> bool {
+/// `__init__.py`, or `setup.py`, and either matching [`is_python_test_filename`] or located
+/// under a standard test directory segment such as `tests/` or `test/`).
+/// Production files (e.g. `src/calc.py`, `app/service.py`, `src/testimonial.py`) return `false`.
+pub fn is_python_test_path(path: &Path) -> bool {
+    if is_python_test_filename(path) {
+        return true;
+    }
     let raw = path.to_string_lossy().replace('\\', "/");
     let lower = raw.to_ascii_lowercase();
     let Some(file_name) = lower.rsplit('/').next() else {
@@ -77,9 +113,6 @@ pub(crate) fn is_python_test_path(path: &Path) -> bool {
     }
     if matches!(file_name, "conftest.py" | "__init__.py" | "setup.py") {
         return false;
-    }
-    if file_name.starts_with("test_") || file_name.ends_with("_test.py") {
-        return true;
     }
     let segments: Vec<&str> = lower.split('/').collect();
     let dir_segments = segments.split_last().map_or(&[][..], |(_, dirs)| dirs);

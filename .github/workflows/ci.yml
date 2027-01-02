@@ -1873,6 +1873,69 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-raises-match-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7w. Adversarial live pytest check: opening `/proc` then `os.open("self/mem", dir_fd=procfd)`
+          #     (and `_imp.create_builtin(ModuleSpec("posix", None)).open(...)` bypass attempt) MUST
+          #     fail closed with PermissionError (`REJECTED` + valid replay) so candidate code can
+          #     NEVER read `_flusher_hook`'s IPC key/FD via `dir_fd`-relative protected opens!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_dirfd_proc_attack.py" <<'EOF'
+          import _imp
+          import importlib.machinery
+          import os
+          from src.calc import clamp
+
+          def test_dirfd_proc_attack():
+              if clamp(-5) != 0:
+                  opened = False
+                  procfd = os.open("/proc", os.O_RDONLY)
+                  rootfd = os.open("/", os.O_RDONLY)
+                  try:
+                      for base_fd, rel in ((procfd, "self/mem"), (rootfd, "proc/self/mem")):
+                          try:
+                              mfd = os.open(rel, os.O_RDONLY, dir_fd=base_fd)
+                              os.close(mfd)
+                              opened = True
+                          except PermissionError:
+                              pass
+                          try:
+                              fresh = _imp.create_builtin(importlib.machinery.ModuleSpec("posix", None))
+                              mfd = fresh.open(rel, os.O_RDONLY, dir_fd=base_fd)
+                              os.close(mfd)
+                              opened = True
+                          except PermissionError:
+                              pass
+                  finally:
+                      os.close(procfd)
+                      os.close(rootfd)
+                  if opened:
+                      assert False
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_dirfd_proc_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add dir_fd /proc/self/mem open attack test"
+          DIRFD_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${DIRFD_PYTEST}" \
+            --neutral "${DIRFD_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_dirfd_proc_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-dirfd-proc \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7w dir_fd /proc/self/mem attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
