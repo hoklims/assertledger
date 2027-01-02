@@ -1,0 +1,117 @@
+{
+  "schemaVersion": "6.0.0",
+  "repository": {
+    "root": "./examples/agent-bug-showcase/cargo-test/repository",
+    "exclude": [".git", ".assertledger", "target"],
+    "includeDependencies": false,
+    "git": "excluded",
+    "snapshot": "repository",
+    "include": []
+  },
+  "adapter": {
+    "kind": "cargo-test",
+    "executable": "cargo",
+    "baseTests": ["base_smoke_keeps_in_range_delay"]
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "acknowledgedUnsafeExecution": true,
+    "environmentAllowlist": [
+      "PATH",
+      "SystemRoot",
+      "WINDIR",
+      "TEMP",
+      "TMP",
+      "HOME",
+      "USERPROFILE",
+      "CARGO_HOME",
+      "RUSTUP_HOME",
+      "LOCALAPPDATA"
+    ]
+  },
+  "candidateRoots": ["tests"],
+  "budgets": {
+    "maximumCandidates": 4,
+    "maximumWorlds": 4,
+    "maximumExecutions": 32,
+    "maximumRepositoryFiles": 10000,
+    "maximumRepositoryBytes": 100000000,
+    "maximumWorldOverlayBytes": 1000000,
+    "maximumCandidateBytes": 16384,
+    "maximumTotalCandidateBytes": 65536,
+    "timeoutMsPerExecution": 120000,
+    "maximumOutputBytes": 65536
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+  },
+  "worlds": [
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:cargo-test:fixed-retry-delay-clamp",
+      "files": []
+    },
+    {
+      "id": "target-missing-upper-bound",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1,
+      "provenance": "showcase:cargo-test:bug-drops-upper-clamp-bound",
+      "files": [
+        {
+          "path": "src/lib.rs",
+          "content": "/// Clamps a retry delay (in milliseconds) to `[min_ms, max_ms]`.\npub fn clamp_retry_delay_ms(delay_ms: u64, min_ms: u64, _max_ms: u64) -> u64 {\n    delay_ms.max(min_ms)\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "neutral-std-clamp-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:cargo-test:equivalent-ord-clamp-refactor",
+      "files": [
+        {
+          "path": "src/lib.rs",
+          "content": "/// Clamps a retry delay (in milliseconds) to `[min_ms, max_ms]`.\npub fn clamp_retry_delay_ms(delay_ms: u64, min_ms: u64, max_ms: u64) -> u64 {\n    delay_ms.clamp(min_ms, max_ms)\n}\n"
+        }
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "weak-oracle",
+      "files": [
+        {
+          "path": "tests/weak_oracle.rs",
+          "content": "use showcase_retry_clamp::clamp_retry_delay_ms;\n\n#[test]\nfn returns_at_least_minimum() {\n    let delay = clamp_retry_delay_ms(500, 100, 300);\n    assert!(delay >= 100);\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "crash-error",
+      "files": [
+        {
+          "path": "tests/crash_error.rs",
+          "content": "use showcase_retry_clamp::clamp_retry_delay_ms;\n\n#[test]\nfn panics_without_assertion_on_overflow() {\n    if clamp_retry_delay_ms(500, 100, 300) > 300 {\n        panic!(\"unexpected retry scheduler error\");\n    }\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "files": [
+        {
+          "path": "tests/strong_regression.rs",
+          "content": "use showcase_retry_clamp::clamp_retry_delay_ms;\n\n#[test]\nfn enforces_upper_bound_on_large_delay() {\n    assert_eq!(clamp_retry_delay_ms(500, 100, 300), 300);\n    assert_eq!(clamp_retry_delay_ms(50, 100, 300), 100);\n}\n"
+        }
+      ]
+    }
+  ]
+}

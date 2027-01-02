@@ -1,0 +1,715 @@
+{
+  "schemaVersion": "6.0.0",
+  "repositoryDigest": "sha256:16e45847f73ba3d626578bd6785d2a673874b997e50e3e95ee78cd0dc52348c5",
+  "evidenceContext": {
+    "engine": {
+      "name": "assertledger",
+      "version": "3.19.0"
+    },
+    "adapter": {
+      "name": "cargo-test",
+      "version": "1.0.0",
+      "configuration": {
+        "baseTests": [
+          "base_smoke_keeps_in_range_delay"
+        ],
+        "kind": "cargo-test",
+        "requestedExecutable": "cargo"
+      }
+    },
+    "execution": {
+      "isolation": "UNSANDBOXED",
+      "environmentAllowlist": [
+        "CARGO_HOME",
+        "HOME",
+        "LOCALAPPDATA",
+        "PATH",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "WINDIR"
+      ],
+      "budgets": {
+        "maximumCandidateBytes": 16384,
+        "maximumCandidates": 4,
+        "maximumExecutions": 32,
+        "maximumOutputBytes": 65536,
+        "maximumRepositoryBytes": 100000000,
+        "maximumRepositoryFiles": 10000,
+        "maximumTotalCandidateBytes": 65536,
+        "maximumWorldOverlayBytes": 1000000,
+        "maximumWorlds": 4,
+        "timeoutMsPerExecution": 120000
+      },
+      "candidateRoots": [
+        "tests"
+      ],
+      "backend": {
+        "kind": "trusted-local",
+        "level": "UNSANDBOXED"
+      }
+    },
+    "repository": {
+      "includeDependencies": false,
+      "omittedLinks": [],
+      "git": null,
+      "snapshot": "repository",
+      "include": [],
+      "preservedLinkCount": 0,
+      "unboundedClosureEdges": []
+    },
+    "worlds": [
+      {
+        "id": "neutral-std-clamp-refactor",
+        "provenance": "showcase:cargo-test:equivalent-ord-clamp-refactor",
+        "digest": "sha256:74729eb6f8424a031cf2a44b8c38361bf5e67927b86098bddd67ac245001f39e"
+      },
+      {
+        "id": "reference",
+        "provenance": "showcase:cargo-test:fixed-retry-delay-clamp",
+        "digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      },
+      {
+        "id": "target-missing-upper-bound",
+        "provenance": "showcase:cargo-test:bug-drops-upper-clamp-bound",
+        "digest": "sha256:9a34fe1e217daadb621eafa10b9bd950b4d6198a6dc0e2b394875cab8e75f13e"
+      }
+    ]
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": [
+      "ASSERTION_FAILURE"
+    ]
+  },
+  "worlds": [
+    {
+      "id": "neutral-std-clamp-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0
+    },
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0
+    },
+    {
+      "id": "target-missing-upper-bound",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1
+    }
+  ],
+  "candidates": [
+    {
+      "id": "crash-error",
+      "digest": "sha256:352d5443a32aafe7fb5c7a363650636360c2b7c83d8b25bd97eceb2e22eda6af",
+      "sizeBytes": 212,
+      "status": "INVALID",
+      "killedTargetIds": [],
+      "targetWeightKilled": 0,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "crash-error:neutral-std-clamp-refactor:1",
+            "crash-error:neutral-std-clamp-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-missing-upper-bound:1",
+            "crash-error:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "crash-error:neutral-std-clamp-refactor:1",
+            "crash-error:neutral-std-clamp-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-missing-upper-bound:1",
+            "crash-error:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "FAILED",
+          "evidenceRunIds": [
+            "crash-error:neutral-std-clamp-refactor:1",
+            "crash-error:neutral-std-clamp-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-missing-upper-bound:1",
+            "crash-error:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": [
+            "CANDIDATE_DISCOVERY_INVALID"
+          ]
+        },
+        {
+          "name": "REFERENCE",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        }
+      ],
+      "reasonCodes": [
+        "CANDIDATE_DISCOVERY_INVALID"
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "digest": "sha256:cffee75bf4403b62e229757f403d208f8200fa04cc19301d71abdac1a2c4e1f8",
+      "sizeBytes": 217,
+      "status": "ELIGIBLE",
+      "killedTargetIds": [
+        "target-missing-upper-bound"
+      ],
+      "targetWeightKilled": 1,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-std-clamp-refactor:1",
+            "strong-regression:neutral-std-clamp-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-missing-upper-bound:1",
+            "strong-regression:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-std-clamp-refactor:1",
+            "strong-regression:neutral-std-clamp-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-missing-upper-bound:1",
+            "strong-regression:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-std-clamp-refactor:1",
+            "strong-regression:neutral-std-clamp-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-missing-upper-bound:1",
+            "strong-regression:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "REFERENCE",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:reference:1",
+            "strong-regression:reference:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-std-clamp-refactor:1",
+            "strong-regression:neutral-std-clamp-refactor:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:target-missing-upper-bound:1",
+            "strong-regression:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        }
+      ],
+      "reasonCodes": [
+        "POLICY_SATISFIED"
+      ]
+    },
+    {
+      "id": "weak-oracle",
+      "digest": "sha256:6f5213fd785e0daee6a4574af2d38056e14b1ac3f5ab1a94d2a6a12787a0b854",
+      "sizeBytes": 171,
+      "status": "WEAK_ORACLE",
+      "killedTargetIds": [],
+      "targetWeightKilled": 0,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-std-clamp-refactor:1",
+            "weak-oracle:neutral-std-clamp-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-missing-upper-bound:1",
+            "weak-oracle:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-std-clamp-refactor:1",
+            "weak-oracle:neutral-std-clamp-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-missing-upper-bound:1",
+            "weak-oracle:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-std-clamp-refactor:1",
+            "weak-oracle:neutral-std-clamp-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-missing-upper-bound:1",
+            "weak-oracle:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "REFERENCE",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-std-clamp-refactor:1",
+            "weak-oracle:neutral-std-clamp-refactor:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "FAILED",
+          "evidenceRunIds": [
+            "weak-oracle:target-missing-upper-bound:1",
+            "weak-oracle:target-missing-upper-bound:2"
+          ],
+          "reasonCodes": [
+            "TARGET_STRENGTH_INSUFFICIENT"
+          ]
+        }
+      ],
+      "reasonCodes": [
+        "TARGET_STRENGTH_INSUFFICIENT"
+      ]
+    }
+  ],
+  "observations": [
+    {
+      "runId": "control:neutral-std-clamp-refactor:1",
+      "candidateId": null,
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1416.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:9a21cc299712d9c3fa09a0851a638fabd515054f9cc0761391b4277c327338ea"
+    },
+    {
+      "runId": "control:neutral-std-clamp-refactor:2",
+      "candidateId": null,
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1694.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:7e099c10e6496b7cbbfd6acb177b0e4f09ddd53ea468f353672d7dd0c86fdf92"
+    },
+    {
+      "runId": "control:reference:1",
+      "candidateId": null,
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1259.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:778bd6e3822a332ad980c1215e2f7cba468ce89ae6b2f3342c68901a2f082a56"
+    },
+    {
+      "runId": "control:reference:2",
+      "candidateId": null,
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1371.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:2903737865795e85d387c2ea4b2cf5291434afcd3066e0dca07a57db3bed1575"
+    },
+    {
+      "runId": "control:target-missing-upper-bound:1",
+      "candidateId": null,
+      "worldId": "target-missing-upper-bound",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1180.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:0e40caac6d5a525f92c60ddb596c4df2293859c2ccd6957312898ce9f484facd"
+    },
+    {
+      "runId": "control:target-missing-upper-bound:2",
+      "candidateId": null,
+      "worldId": "target-missing-upper-bound",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 1349.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:7961e6e12c8897a3cd1ecbf8dc6969ff2eaec1e58257326c667d08c140ef9f1d",
+      "stderrDigest": "sha256:3ad09ddfb61d846835477eca49356ec02fef15d1cb243c9a45f506e7a61e3599"
+    },
+    {
+      "runId": "crash-error:neutral-std-clamp-refactor:1",
+      "candidateId": "crash-error",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1645.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:c3976303fba86316d1b3c8eec2c535678eb14a90817f6258ecb723e675657c78",
+      "stderrDigest": "sha256:1d52c27e31e9021542b1defc3850f2cd4e42233f0a08f576da99826dd9106196"
+    },
+    {
+      "runId": "crash-error:neutral-std-clamp-refactor:2",
+      "candidateId": "crash-error",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1809.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:c3976303fba86316d1b3c8eec2c535678eb14a90817f6258ecb723e675657c78",
+      "stderrDigest": "sha256:facc2e431c7949ce25c079ed400022b4173fac8643435ce3910340ffc750326a"
+    },
+    {
+      "runId": "crash-error:reference:1",
+      "candidateId": "crash-error",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1447.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:c3976303fba86316d1b3c8eec2c535678eb14a90817f6258ecb723e675657c78",
+      "stderrDigest": "sha256:fa3ab9be8386e10aabe8934380c7bdfd84f4e053e7c79e2e6e08191d9d4ae9a8"
+    },
+    {
+      "runId": "crash-error:reference:2",
+      "candidateId": "crash-error",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1448.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:c3976303fba86316d1b3c8eec2c535678eb14a90817f6258ecb723e675657c78",
+      "stderrDigest": "sha256:aa4b7dd1741c529201f1a165496498538fe60f5eebfff141e9873e99b9d9299d"
+    },
+    {
+      "runId": "crash-error:target-missing-upper-bound:1",
+      "candidateId": "crash-error",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 1,
+      "outcome": "PROCESS_CRASH",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": false,
+      "durationMs": 1769.0,
+      "exitCode": 101,
+      "stdoutDigest": "sha256:6f581997f7b6e4da8bee7994c615a375e6465331800b709e86c6a13c4022875e",
+      "stderrDigest": "sha256:894a9824c5bd0c2b86b44d736d780f18848ecb838e83440cd0966cf4b17cb33c"
+    },
+    {
+      "runId": "crash-error:target-missing-upper-bound:2",
+      "candidateId": "crash-error",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 2,
+      "outcome": "PROCESS_CRASH",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": false,
+      "durationMs": 1645.0,
+      "exitCode": 101,
+      "stdoutDigest": "sha256:465ed9f15b37afcc6793020dcd3d4e5ec789179f264e7abfd14b3d46681cd611",
+      "stderrDigest": "sha256:0be2bfc0f0681ec842c64d8acfbeb0b2713d94e482628b90c08cc6415441b7ad"
+    },
+    {
+      "runId": "strong-regression:neutral-std-clamp-refactor:1",
+      "candidateId": "strong-regression",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1653.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:3e16755243fced50f65866e23b1834d90fbfc1a01f5563cbf1822338f203c7bb",
+      "stderrDigest": "sha256:c330b1d06b85f330a77f1d281208da114343bcf6673db14a1f6f821fcbbe62c6"
+    },
+    {
+      "runId": "strong-regression:neutral-std-clamp-refactor:2",
+      "candidateId": "strong-regression",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1556.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:3e16755243fced50f65866e23b1834d90fbfc1a01f5563cbf1822338f203c7bb",
+      "stderrDigest": "sha256:d465c290271377268efd31ad3c17ca120aa9e416c8e5baad482cde50e7d4735d"
+    },
+    {
+      "runId": "strong-regression:reference:1",
+      "candidateId": "strong-regression",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1490.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:3e16755243fced50f65866e23b1834d90fbfc1a01f5563cbf1822338f203c7bb",
+      "stderrDigest": "sha256:b33206b5138c7ef8c3e0e4c241c202d09a0e9a67387a6ff2913df16d45b2a63a"
+    },
+    {
+      "runId": "strong-regression:reference:2",
+      "candidateId": "strong-regression",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1457.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:3e16755243fced50f65866e23b1834d90fbfc1a01f5563cbf1822338f203c7bb",
+      "stderrDigest": "sha256:d0d53c864cde5528e65108449fdf22193d808e0f55fb934a5235bc5a4b206bfe"
+    },
+    {
+      "runId": "strong-regression:target-missing-upper-bound:1",
+      "candidateId": "strong-regression",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 1,
+      "outcome": "ASSERTION_FAILURE",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1655.0,
+      "exitCode": 101,
+      "stdoutDigest": "sha256:bac71b73536c4a8e8a6a2359d311b90d3f1162a06cb6cd5849c8de5ea7149587",
+      "stderrDigest": "sha256:8b85a67dd51fc310b13b3373c0c25ff4e9ec5b09a7142a895ac7b6a65e2c0a38"
+    },
+    {
+      "runId": "strong-regression:target-missing-upper-bound:2",
+      "candidateId": "strong-regression",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 2,
+      "outcome": "ASSERTION_FAILURE",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1862.0,
+      "exitCode": 101,
+      "stdoutDigest": "sha256:858da87bd75b5fedd17f66ede26f8c30f78dc5c7e61763eee5e0259c935eddaf",
+      "stderrDigest": "sha256:d08b511ccc9208108181e5cb613daf3f7b72f85e0a499b48e3b64796d62c8050"
+    },
+    {
+      "runId": "weak-oracle:neutral-std-clamp-refactor:1",
+      "candidateId": "weak-oracle",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1372.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:0f340a247e9eae6ae415f0e1ff68e8d44360ef5b0d511a2844ff21919d5f1cc3"
+    },
+    {
+      "runId": "weak-oracle:neutral-std-clamp-refactor:2",
+      "candidateId": "weak-oracle",
+      "worldId": "neutral-std-clamp-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1290.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:20486ac69e0401a58f328eeef618fc343b075e2276d6b8b826710abd2cbab966"
+    },
+    {
+      "runId": "weak-oracle:reference:1",
+      "candidateId": "weak-oracle",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1657.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:91a0bd20714aa298ed7c040b5fc12f199afc5339d41b7e976a4cf3c82d920c25"
+    },
+    {
+      "runId": "weak-oracle:reference:2",
+      "candidateId": "weak-oracle",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1485.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:32096b88a8b5b53e1d0e662ec25f761e8fba5033bb55eeeb388e6a7eb883cf61"
+    },
+    {
+      "runId": "weak-oracle:target-missing-upper-bound:1",
+      "candidateId": "weak-oracle",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 1592.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:b057a6b4c0ea2682018446690cf6fe563ca3d4ec8bcd1273768620799c9ca752"
+    },
+    {
+      "runId": "weak-oracle:target-missing-upper-bound:2",
+      "candidateId": "weak-oracle",
+      "worldId": "target-missing-upper-bound",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 2160.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:cca933095797f09ff75e2a8ce27e5d4a759b10bf469c10d39d00f7a06fe58534",
+      "stderrDigest": "sha256:1bc938c9a312afc319bc53dc5f8ffc1dc55d5e3cd0e498f7cc2e7c8db1655d46"
+    }
+  ],
+  "decision": {
+    "status": "VERIFIED",
+    "selectedCandidateIds": [
+      "strong-regression"
+    ],
+    "reasonCodes": [
+      "POLICY_SATISFIED"
+    ]
+  },
+  "decisionDigest": "sha256:f2c466767a5f90c3502447c4a02b29888b97be47164220cee573f4568dd77ec9",
+  "artifactDigest": "sha256:d00d458e45794829bd1acb20d1ef44bf2146beeade26139280ad738a4f29364d",
+  "adapter": {
+    "kind": "cargo-test"
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "level": "UNSANDBOXED",
+    "acknowledgedUnsafeExecution": true
+  },
+  "limitations": [
+    "UNSANDBOXED trusted-local execution cannot safely contain hostile candidate code.",
+    "Process-tree termination is best effort and depends on host operating-system facilities.",
+    "Diagnostic: crash-error:target-missing-upper-bound:1: cargo-test candidate failure was not attributed to a candidate assertion macro (macroShadowed=false, candidateFailures=1, ownedAssertions=0)",
+    "Diagnostic: crash-error:target-missing-upper-bound:2: cargo-test candidate failure was not attributed to a candidate assertion macro (macroShadowed=false, candidateFailures=1, ownedAssertions=0)"
+  ]
+}

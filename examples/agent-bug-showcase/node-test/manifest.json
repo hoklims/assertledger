@@ -1,0 +1,721 @@
+{
+  "schemaVersion": "6.0.0",
+  "repositoryDigest": "sha256:a8b3ed49e05e1d94d7d52d68e0fd3e4787066c8bb8290ea34a70a44950783131",
+  "evidenceContext": {
+    "engine": {
+      "name": "assertledger",
+      "version": "3.19.0"
+    },
+    "adapter": {
+      "name": "node-test",
+      "version": "1.0.0",
+      "configuration": {
+        "baseTestFiles": [
+          "tests/base.test.js"
+        ],
+        "kind": "node-test",
+        "profile": {
+          "capabilities": {
+            "attributesPerAssertionFailure": true,
+            "detectsCollectionFailure": false,
+            "detectsCompileFailure": false
+          },
+          "official": true,
+          "profileId": "node-test",
+          "profileVersion": "1.0.0",
+          "reporterDigest": "sha256:1ac7b13724d344a9dad8221e38e7c75eecda20344617c7a61083dff6eda0f2a1"
+        },
+        "requestedExecutable": "node"
+      }
+    },
+    "execution": {
+      "isolation": "UNSANDBOXED",
+      "environmentAllowlist": [
+        "HOME",
+        "PATH",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "WINDIR"
+      ],
+      "budgets": {
+        "maximumCandidateBytes": 16384,
+        "maximumCandidates": 4,
+        "maximumExecutions": 32,
+        "maximumOutputBytes": 65536,
+        "maximumRepositoryBytes": 100000000,
+        "maximumRepositoryFiles": 10000,
+        "maximumTotalCandidateBytes": 65536,
+        "maximumWorldOverlayBytes": 1000000,
+        "maximumWorlds": 4,
+        "timeoutMsPerExecution": 20000
+      },
+      "candidateRoots": [
+        "tests/candidates"
+      ],
+      "backend": {
+        "kind": "trusted-local",
+        "level": "UNSANDBOXED"
+      }
+    },
+    "repository": {
+      "includeDependencies": false,
+      "omittedLinks": [],
+      "git": null,
+      "snapshot": "repository",
+      "include": [],
+      "preservedLinkCount": 0,
+      "unboundedClosureEdges": []
+    },
+    "worlds": [
+      {
+        "id": "neutral-factor-refactor",
+        "provenance": "showcase:node-test:equivalent-multiplier-refactor",
+        "digest": "sha256:09de7911b996dbb3babf98d1bb4d23c64adfdb28ea8bd2e1248a45d432866bca"
+      },
+      {
+        "id": "reference",
+        "provenance": "showcase:node-test:fixed-apply-discount",
+        "digest": "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      },
+      {
+        "id": "target-discount-amount-returned",
+        "provenance": "showcase:node-test:bug-returns-discount-not-total",
+        "digest": "sha256:fb8f8615dc07981cfe1b577211f108b0f9cd2d85f301d48030e59be8c7306e44"
+      }
+    ]
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": [
+      "ASSERTION_FAILURE"
+    ]
+  },
+  "worlds": [
+    {
+      "id": "neutral-factor-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0
+    },
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0
+    },
+    {
+      "id": "target-discount-amount-returned",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1
+    }
+  ],
+  "candidates": [
+    {
+      "id": "crash-error",
+      "digest": "sha256:7930b5164b970814f4f52f41b48be34319bb6476e0d0cc0c5fedc5cd8e4dc7cd",
+      "sizeBytes": 240,
+      "status": "INVALID",
+      "killedTargetIds": [],
+      "targetWeightKilled": 0,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "crash-error:neutral-factor-refactor:1",
+            "crash-error:neutral-factor-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-discount-amount-returned:1",
+            "crash-error:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "crash-error:neutral-factor-refactor:1",
+            "crash-error:neutral-factor-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-discount-amount-returned:1",
+            "crash-error:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "FAILED",
+          "evidenceRunIds": [
+            "crash-error:neutral-factor-refactor:1",
+            "crash-error:neutral-factor-refactor:2",
+            "crash-error:reference:1",
+            "crash-error:reference:2",
+            "crash-error:target-discount-amount-returned:1",
+            "crash-error:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": [
+            "CANDIDATE_DISCOVERY_INVALID"
+          ]
+        },
+        {
+          "name": "REFERENCE",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "NOT_RUN",
+          "evidenceRunIds": [],
+          "reasonCodes": [
+            "PREREQUISITE_GATE_FAILED"
+          ]
+        }
+      ],
+      "reasonCodes": [
+        "CANDIDATE_DISCOVERY_INVALID"
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "digest": "sha256:ea62c22edf668a870900ddbdaecbebc4daebea4d291cb2a078e78dbcf6a90976",
+      "sizeBytes": 277,
+      "status": "ELIGIBLE",
+      "killedTargetIds": [
+        "target-discount-amount-returned"
+      ],
+      "targetWeightKilled": 1,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-factor-refactor:1",
+            "strong-regression:neutral-factor-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-discount-amount-returned:1",
+            "strong-regression:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-factor-refactor:1",
+            "strong-regression:neutral-factor-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-discount-amount-returned:1",
+            "strong-regression:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-factor-refactor:1",
+            "strong-regression:neutral-factor-refactor:2",
+            "strong-regression:reference:1",
+            "strong-regression:reference:2",
+            "strong-regression:target-discount-amount-returned:1",
+            "strong-regression:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "REFERENCE",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:reference:1",
+            "strong-regression:reference:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:neutral-factor-refactor:1",
+            "strong-regression:neutral-factor-refactor:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "strong-regression:target-discount-amount-returned:1",
+            "strong-regression:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        }
+      ],
+      "reasonCodes": [
+        "POLICY_SATISFIED"
+      ]
+    },
+    {
+      "id": "weak-oracle",
+      "digest": "sha256:bdf0a1e2b677c1d6ece3bfeb892c4d4a2e7fd0b4d50a5d7a15c039be0de28978",
+      "sizeBytes": 295,
+      "status": "WEAK_ORACLE",
+      "killedTargetIds": [],
+      "targetWeightKilled": 0,
+      "gates": [
+        {
+          "name": "COMPLETENESS",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-factor-refactor:1",
+            "weak-oracle:neutral-factor-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-discount-amount-returned:1",
+            "weak-oracle:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "STABILITY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-factor-refactor:1",
+            "weak-oracle:neutral-factor-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-discount-amount-returned:1",
+            "weak-oracle:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "DISCOVERY",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-factor-refactor:1",
+            "weak-oracle:neutral-factor-refactor:2",
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2",
+            "weak-oracle:target-discount-amount-returned:1",
+            "weak-oracle:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "REFERENCE",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:reference:1",
+            "weak-oracle:reference:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "NEUTRAL",
+          "status": "PASSED",
+          "evidenceRunIds": [
+            "weak-oracle:neutral-factor-refactor:1",
+            "weak-oracle:neutral-factor-refactor:2"
+          ],
+          "reasonCodes": []
+        },
+        {
+          "name": "TARGET_STRENGTH",
+          "status": "FAILED",
+          "evidenceRunIds": [
+            "weak-oracle:target-discount-amount-returned:1",
+            "weak-oracle:target-discount-amount-returned:2"
+          ],
+          "reasonCodes": [
+            "TARGET_STRENGTH_INSUFFICIENT"
+          ]
+        }
+      ],
+      "reasonCodes": [
+        "TARGET_STRENGTH_INSUFFICIENT"
+      ]
+    }
+  ],
+  "observations": [
+    {
+      "runId": "control:neutral-factor-refactor:1",
+      "candidateId": null,
+      "worldId": "neutral-factor-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 241.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "control:neutral-factor-refactor:2",
+      "candidateId": null,
+      "worldId": "neutral-factor-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 114.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "control:reference:1",
+      "candidateId": null,
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 114.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "control:reference:2",
+      "candidateId": null,
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 119.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "control:target-discount-amount-returned:1",
+      "candidateId": null,
+      "worldId": "target-discount-amount-returned",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 111.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "control:target-discount-amount-returned:2",
+      "candidateId": null,
+      "worldId": "target-discount-amount-returned",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 1,
+      "candidateTestsDiscovered": 0,
+      "attributed": false,
+      "durationMs": 125.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:neutral-factor-refactor:1",
+      "candidateId": "crash-error",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 211.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:neutral-factor-refactor:2",
+      "candidateId": "crash-error",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 122.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:reference:1",
+      "candidateId": "crash-error",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 131.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:reference:2",
+      "candidateId": "crash-error",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 136.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:target-discount-amount-returned:1",
+      "candidateId": "crash-error",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 1,
+      "outcome": "PROCESS_CRASH",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": false,
+      "durationMs": 137.0,
+      "exitCode": 1,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "crash-error:target-discount-amount-returned:2",
+      "candidateId": "crash-error",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 2,
+      "outcome": "PROCESS_CRASH",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": false,
+      "durationMs": 136.0,
+      "exitCode": 1,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:neutral-factor-refactor:1",
+      "candidateId": "strong-regression",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 117.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:neutral-factor-refactor:2",
+      "candidateId": "strong-regression",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 127.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:reference:1",
+      "candidateId": "strong-regression",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 161.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:reference:2",
+      "candidateId": "strong-regression",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 130.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:target-discount-amount-returned:1",
+      "candidateId": "strong-regression",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 1,
+      "outcome": "ASSERTION_FAILURE",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 139.0,
+      "exitCode": 1,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "strong-regression:target-discount-amount-returned:2",
+      "candidateId": "strong-regression",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 2,
+      "outcome": "ASSERTION_FAILURE",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 119.0,
+      "exitCode": 1,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:neutral-factor-refactor:1",
+      "candidateId": "weak-oracle",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 216.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:neutral-factor-refactor:2",
+      "candidateId": "weak-oracle",
+      "worldId": "neutral-factor-refactor",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 127.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:reference:1",
+      "candidateId": "weak-oracle",
+      "worldId": "reference",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 156.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:reference:2",
+      "candidateId": "weak-oracle",
+      "worldId": "reference",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 128.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:target-discount-amount-returned:1",
+      "candidateId": "weak-oracle",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 1,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 260.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "runId": "weak-oracle:target-discount-amount-returned:2",
+      "candidateId": "weak-oracle",
+      "worldId": "target-discount-amount-returned",
+      "attempt": 2,
+      "outcome": "PASS",
+      "testsDiscovered": 2,
+      "candidateTestsDiscovered": 1,
+      "attributed": true,
+      "durationMs": 137.0,
+      "exitCode": 0,
+      "stdoutDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stderrDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "decision": {
+    "status": "VERIFIED",
+    "selectedCandidateIds": [
+      "strong-regression"
+    ],
+    "reasonCodes": [
+      "POLICY_SATISFIED"
+    ]
+  },
+  "decisionDigest": "sha256:ce8b9ce5ce8b8126166e546bbdd3b531816a5f6542853f6835e0ea5b0c1bae2e",
+  "artifactDigest": "sha256:73d2d6280ff47c5dd4f50dcf9bfd017e84a3cb4a08d514b927c0e59a70defb04",
+  "adapter": {
+    "kind": "node-test"
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "level": "UNSANDBOXED",
+    "acknowledgedUnsafeExecution": true
+  },
+  "limitations": [
+    "UNSANDBOXED trusted-local execution cannot safely contain hostile candidate code.",
+    "Process-tree termination is best effort and depends on host operating-system facilities."
+  ]
+}

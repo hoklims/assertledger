@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "6.0.0",
+  "repository": {
+    "root": "./examples/agent-bug-showcase/node-test/repository",
+    "exclude": [".git", ".assertledger", "node_modules"],
+    "includeDependencies": false,
+    "git": "excluded",
+    "snapshot": "repository",
+    "include": []
+  },
+  "adapter": {
+    "kind": "node-test",
+    "executable": "node",
+    "baseTestFiles": ["tests/base.test.js"]
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "acknowledgedUnsafeExecution": true,
+    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]
+  },
+  "candidateRoots": ["tests/candidates"],
+  "budgets": {
+    "maximumCandidates": 4,
+    "maximumWorlds": 4,
+    "maximumExecutions": 32,
+    "maximumRepositoryFiles": 10000,
+    "maximumRepositoryBytes": 100000000,
+    "maximumWorldOverlayBytes": 1000000,
+    "maximumCandidateBytes": 16384,
+    "maximumTotalCandidateBytes": 65536,
+    "timeoutMsPerExecution": 20000,
+    "maximumOutputBytes": 65536
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+  },
+  "worlds": [
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:node-test:fixed-apply-discount",
+      "files": []
+    },
+    {
+      "id": "target-discount-amount-returned",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1,
+      "provenance": "showcase:node-test:bug-returns-discount-not-total",
+      "files": [
+        {
+          "path": "src/pricing.js",
+          "content": "export function applyDiscount(priceCents, percent) {\n  const clamped = Math.max(0, Math.min(100, percent));\n  if (clamped === 0) {\n    return priceCents;\n  }\n  return Math.round((priceCents * clamped) / 100);\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "neutral-factor-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:node-test:equivalent-multiplier-refactor",
+      "files": [
+        {
+          "path": "src/pricing.js",
+          "content": "export function applyDiscount(priceCents, percent) {\n  const clamped = Math.max(0, Math.min(100, percent));\n  return Math.round((priceCents * (100 - clamped)) / 100);\n}\n"
+        }
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "weak-oracle",
+      "files": [
+        {
+          "path": "tests/candidates/weak-oracle.test.js",
+          "content": "import assert from \"node:assert/strict\";\nimport test from \"node:test\";\nimport { applyDiscount } from \"../../src/pricing.js\";\n\ntest(\"returns a non-negative integer\", () => {\n  const result = applyDiscount(1000, 20);\n  assert.equal(typeof result, \"number\");\n  assert.equal(result >= 0, true);\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "crash-error",
+      "files": [
+        {
+          "path": "tests/candidates/crash-error.test.js",
+          "content": "import test from \"node:test\";\nimport { applyDiscount } from \"../../src/pricing.js\";\n\ntest(\"throws generic error on wrong discount\", () => {\n  if (applyDiscount(1000, 20) !== 800) {\n    throw new Error(\"unexpected pricing failure\");\n  }\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "files": [
+        {
+          "path": "tests/candidates/strong-regression.test.js",
+          "content": "import assert from \"node:assert/strict\";\nimport test from \"node:test\";\nimport { applyDiscount } from \"../../src/pricing.js\";\n\ntest(\"subtracts percentage discount from price\", () => {\n  assert.equal(applyDiscount(1000, 20), 800);\n  assert.equal(applyDiscount(500, 100), 0);\n});\n"
+        }
+      ]
+    }
+  ]
+}

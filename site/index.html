@@ -45,6 +45,7 @@
         <nav class="topnav" aria-label="Primary navigation" data-i18n-attr="aria-label:nav.aria">
           <a href="#bench" data-i18n="nav.bench">Bench</a>
           <a href="#tamper" data-i18n="nav.tamper">Tamper Lab</a>
+          <a href="showcase.html" data-i18n="nav.showcase">Showcase</a>
           <a href="#install" data-i18n="nav.install">Install</a>
         </nav>
 
@@ -165,7 +166,10 @@
         <div class="wrap">
           <div style="display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap">
             <h2 class="sec-heading" id="tamper-title" data-i18n="tamper.title">Try to forge the proof.</h2>
-            <a class="btn" id="ci-commit-link" href="https://github.com/hoklims/assertledger" hidden>Commit</a>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <a class="btn" href="showcase.html" data-i18n="tamper.showcaseLink">Real showcase proof</a>
+              <a class="btn" id="ci-commit-link" href="https://github.com/hoklims/assertledger" hidden>Commit</a>
+            </div>
           </div>
           <p class="sec-lead" data-i18n="tamper.lead">
             Every manifest is sealed by canonical UTF-16 SHA-256 digests and a pure 6-gate replay. Click any highlighted value on the sheet to tamper with it, or drop your own local manifest.json.

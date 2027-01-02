@@ -137,6 +137,11 @@ What you get inside the Proof Explorer:
 - **Zero-Upload Drag & Drop**: Inspect any local `manifest.json` directly in your browser on GitHub
   Pages at **[https://hoklims.github.io/assertledger/](https://hoklims.github.io/assertledger/)**
   (100% client-side, zero network upload).
+- **Real Public Showcase**: Explore a real sealed `node-test` proof contrasting `WEAK_ORACLE`,
+  `PROCESS_CRASH`, and `VERIFIED` at
+  **[https://hoklims.github.io/assertledger/showcase.html](https://hoklims.github.io/assertledger/showcase.html)**,
+  or replay all committed proofs from [`examples/agent-bug-showcase/`](examples/agent-bug-showcase/README.md)
+  (`node-test`, `bun-test`, and `cargo-test`, plus `pytest` and `jest` v7 recipes).
 
 ## A passing test can miss the bug
 
