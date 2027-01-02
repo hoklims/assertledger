@@ -1171,20 +1171,31 @@ def _install_recorder_hook(
                         for _cmv in list(_REAL_TYPE_GETATTR(_mv, "__dict__").values()):
                             _fn = getattr(_cmv, "__func__", None) or getattr(_cmv, "fget", None) or _cmv
                             _add_fn_code_tree(_runner_unwind_codes, _fn)
+    _ctx_exit_codes = set()
     try:
         import contextlib as _al_ctx_rc
         _gcm = getattr(_al_ctx_rc, "_GeneratorContextManager", None)
         if _gcm is not None:
             _add_fn_code_tree(_runner_unwind_codes, getattr(_gcm, "__exit__", None))
+            _add_fn_code_tree(_ctx_exit_codes, getattr(_gcm, "__exit__", None))
+        _agcm = getattr(_al_ctx_rc, "_AsyncGeneratorContextManager", None)
+        if _agcm is not None:
+            _add_fn_code_tree(_runner_unwind_codes, getattr(_agcm, "__aexit__", None))
+            _add_fn_code_tree(_ctx_exit_codes, getattr(_agcm, "__aexit__", None))
     except Exception:
         pass
+    _CTX_EXIT_CODES = frozenset(_ctx_exit_codes)
     _TRUSTED_RUNNER_UNWIND_CODES = frozenset(_runner_unwind_codes)
 
     _MON_MOD = getattr(_al_sys, "monitoring", None)
     _MON_TOOL_ID = [None]
     _MON_EVENTS_MASK = [0]
+    _MON_EV_RAISE = None
+    _MON_EV_RERAISE = None
+    _MON_EV_HANDLED = None
     _REAL_MON_GET_TOOL = getattr(_MON_MOD, "get_tool", None) if _MON_MOD is not None else None
     _REAL_MON_GET_EVENTS = getattr(_MON_MOD, "get_events", None) if _MON_MOD is not None else None
+    _REAL_MON_GET_CALLBACK = getattr(_MON_MOD, "get_callback", None) if _MON_MOD is not None else None
 
     def _is_tracked_exc(exc):
         et = _REAL_TYPE(exc)
@@ -1214,10 +1225,10 @@ def _install_recorder_hook(
                     and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
                     and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
                 )
-                _EXC_TRACK[eid] = [exc, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], None]
+                _EXC_TRACK[eid] = [exc, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], []]
                 return
             if rec[0] is not exc:
-                _EXC_TRACK[eid] = [exc, "tainted", None, _CUR_CALL_SEQ[0], None]
+                _EXC_TRACK[eid] = [exc, "tainted", None, _CUR_CALL_SEQ[0], []]
                 return
             st = rec[1]
             if st == "tainted":
@@ -1225,7 +1236,26 @@ def _install_recorder_hook(
             if st == "handled":
                 if code in _TRUSTED_RUNNER_CATCH_CODES:
                     rec[1] = "runner_caught"
-                    rec[4] = None
+                    rec[4].clear()
+                elif rec[4] and _CTX_EXIT_CODES:
+                    is_ctx_prop = False
+                    try:
+                        cur_f = _REAL_GETFRAME(1)
+                        caller_f = _FRAME_BACK_GET(cur_f) if cur_f is not None else None
+                        gcaller_f = _FRAME_BACK_GET(caller_f) if caller_f is not None else None
+                        if (
+                            caller_f is not None
+                            and gcaller_f is not None
+                            and _FRAME_CODE_GET(caller_f) in _CTX_EXIT_CODES
+                            and _FRAME_CODE_GET(gcaller_f) is rec[4][-1]
+                        ):
+                            is_ctx_prop = True
+                    except Exception:
+                        is_ctx_prop = False
+                    if is_ctx_prop:
+                        rec[1] = "unwinding"
+                    else:
+                        rec[1] = "tainted"
                 else:
                     rec[1] = "tainted"
                 return
@@ -1256,10 +1286,15 @@ def _install_recorder_hook(
             if rec[1] == "unwinding":
                 if code in _TRUSTED_RUNNER_CATCH_CODES:
                     rec[1] = "runner_caught"
-                    rec[4] = None
-                else:
+                    rec[4].clear()
+                elif code in _CTX_EXIT_CODES and rec[4]:
                     rec[1] = "handled"
-                    rec[4] = code
+                else:
+                    if _REAL_LEN(rec[4]) < 64:
+                        rec[4].append(code)
+                        rec[1] = "handled"
+                    else:
+                        rec[1] = "tainted"
         except BaseException:
             pass
 
@@ -1279,9 +1314,9 @@ def _install_recorder_hook(
                     and 0 <= offset < _REAL_LEN(raw_code)
                     and raw_code[offset] == _RERAISE_OP
                 )
-                if is_compiler_reraise and code is rec[4]:
+                if is_compiler_reraise and rec[4] and rec[4][-1] is code:
+                    rec[4].pop()
                     rec[1] = "unwinding"
-                    rec[4] = None
                 else:
                     rec[1] = "tainted"
         except BaseException:
@@ -1290,13 +1325,16 @@ def _install_recorder_hook(
     if _MON_MOD is not None:
         try:
             _mon_ev = _MON_MOD.events
-            _mask = _mon_ev.RAISE | _mon_ev.RERAISE | _mon_ev.EXCEPTION_HANDLED
+            _MON_EV_RAISE = _mon_ev.RAISE
+            _MON_EV_RERAISE = _mon_ev.RERAISE
+            _MON_EV_HANDLED = _mon_ev.EXCEPTION_HANDLED
+            _mask = _MON_EV_RAISE | _MON_EV_RERAISE | _MON_EV_HANDLED
             for _cand_tid in (5, 4, 3, 2, 1):
                 if _MON_MOD.get_tool(_cand_tid) is None:
                     _MON_MOD.use_tool_id(_cand_tid, "assertledger_pytest")
-                    _MON_MOD.register_callback(_cand_tid, _mon_ev.RAISE, _on_mon_raise)
-                    _MON_MOD.register_callback(_cand_tid, _mon_ev.RERAISE, _on_mon_reraise)
-                    _MON_MOD.register_callback(_cand_tid, _mon_ev.EXCEPTION_HANDLED, _on_mon_handled)
+                    _MON_MOD.register_callback(_cand_tid, _MON_EV_RAISE, _on_mon_raise)
+                    _MON_MOD.register_callback(_cand_tid, _MON_EV_RERAISE, _on_mon_reraise)
+                    _MON_MOD.register_callback(_cand_tid, _MON_EV_HANDLED, _on_mon_handled)
                     _MON_MOD.set_events(_cand_tid, _mask)
                     _MON_TOOL_ID[0] = _cand_tid
                     _MON_EVENTS_MASK[0] = _mask
@@ -1809,11 +1847,20 @@ def _install_recorder_hook(
                 ok = False
         if _MON_TOOL_ID[0] is not None and _REAL_MON_GET_TOOL is not None and _REAL_MON_GET_EVENTS is not None:
             try:
+                _tid = _MON_TOOL_ID[0]
                 if (
-                    _REAL_MON_GET_TOOL(_MON_TOOL_ID[0]) != "assertledger_pytest"
-                    or _REAL_MON_GET_EVENTS(_MON_TOOL_ID[0]) != _MON_EVENTS_MASK[0]
+                    _raw_attr(_al_sys, "monitoring", None) is not _MON_MOD
+                    or _REAL_MON_GET_TOOL(_tid) != "assertledger_pytest"
+                    or _REAL_MON_GET_EVENTS(_tid) != _MON_EVENTS_MASK[0]
                 ):
                     ok = False
+                if _REAL_MON_GET_CALLBACK is not None:
+                    if (
+                        _REAL_MON_GET_CALLBACK(_tid, _MON_EV_RAISE) is not _on_mon_raise
+                        or _REAL_MON_GET_CALLBACK(_tid, _MON_EV_RERAISE) is not _on_mon_reraise
+                        or _REAL_MON_GET_CALLBACK(_tid, _MON_EV_HANDLED) is not _on_mon_handled
+                    ):
+                        ok = False
             except Exception:
                 ok = False
         if not ok:
@@ -2085,6 +2132,8 @@ def _install_recorder_hook(
                 return (None, "call", False)
             allowed_states = ("unwinding", "runner_caught", "handled") if subtest_verified else ("unwinding", "runner_caught")
             if rec[1] not in allowed_states:
+                return (None, "call", False)
+            if not subtest_verified and rec[4]:
                 return (None, "call", False)
 
         idx = _REAL_LEN(frames) - 1
@@ -2862,8 +2911,10 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     import builtins as _al_builtins
     import os as _al_os
     import posixpath as _al_posixpath
+    import signal as _al_signal
     import sys as _al_sys
     import tempfile as _al_tempfile
+    import threading as _al_threading
 
     _REAL_TYPE = _al_builtins.type
     _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
@@ -2871,6 +2922,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_STR = _al_builtins.str
     _REAL_GETFRAME = _al_sys._getframe
+    _REAL_GET_IDENT = _al_threading.get_ident
     _REAL_OS_GETCWD = _al_os.getcwd
     _REAL_OS_FSDECODE = _al_os.fsdecode
     _REAL_OS_PATH_REALPATH = _al_os.path.realpath
@@ -2879,7 +2931,19 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     _OS_SEP = _al_os.sep
     _IS_POSIX = _al_os.name == "posix"
     _SELF_PID = _al_os.getpid()
-    _in_guard = [False]
+    _SIGMASK_FN = getattr(_al_signal, "pthread_sigmask", None)
+    _SIG_BLOCK = getattr(_al_signal, "SIG_BLOCK", None)
+    _SIG_SETMASK = getattr(_al_signal, "SIG_SETMASK", None)
+    _unblockable = set()
+    for _ub in ("SIGKILL", "SIGSTOP"):
+        _s = getattr(_al_signal, _ub, None)
+        if _s is not None:
+            _unblockable.add(_s)
+    _BLOCKABLE_SIGS = frozenset(
+        s for s in getattr(_al_signal, "valid_signals", lambda: ())() if s not in _unblockable
+    )
+    _realpath_tids = set()
+    _getframe_tids = set()
 
     def _is_int_like(obj):
         return _REAL_INT in _REAL_TYPE_GETATTR(_REAL_TYPE(obj), "__mro__")
@@ -2912,8 +2976,9 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         except Exception:
             return ()
         out = [_clean_norm(s)]
-        if not _in_guard[0]:
-            _in_guard[0] = True
+        tid = _REAL_GET_IDENT()
+        if tid not in _realpath_tids:
+            _realpath_tids.add(tid)
             try:
                 real = _REAL_OS_PATH_REALPATH(s)
                 rn = _clean_norm(real)
@@ -2922,7 +2987,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             except Exception:
                 pass
             finally:
-                _in_guard[0] = False
+                _realpath_tids.discard(tid)
         return tuple(out)
 
     _out_dir_norms = set()
@@ -3036,55 +3101,93 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                 return True
         return False
 
+    _UNCONDITIONAL_DENY_EVENTS = frozenset((
+        "gc.get_objects",
+        "gc.get_referents",
+        "gc.get_referrers",
+        "sys.settrace",
+        "sys.setprofile",
+        "sys.addaudithook",
+        "sys._current_frames",
+        "subprocess.Popen",
+        "os.fork",
+        "os.forkpty",
+        "os.posix_spawn",
+        "os.exec",
+        "os.system",
+        "signal.pthread_kill",
+    ))
+    _POSIX_CTYPES_EVENTS = frozenset((
+        "ctypes.dlopen",
+        "ctypes.dlsym",
+        "ctypes.call_function",
+        "ctypes.cdata",
+    ))
+    _FS_MUTATION_EVENTS = frozenset((
+        "os.remove",
+        "os.unlink",
+        "os.rename",
+        "os.symlink",
+        "os.link",
+        "os.chmod",
+        "os.truncate",
+    ))
+    _GUARDED_EVENTS = (
+        _UNCONDITIONAL_DENY_EVENTS
+        | _POSIX_CTYPES_EVENTS
+        | _FS_MUTATION_EVENTS
+        | frozenset(("open", "code.__new__", "sys._getframe", "os.kill", "os.killpg", "import"))
+    )
+
     def _guard_hook(event, args):
-        if _in_guard[0]:
+        if event not in _GUARDED_EVENTS and not event.startswith("sys.monitoring."):
             return
-        if event == "open":
-            if args:
-                target = args[0]
-                if _is_int_like(target):
-                    fd_num = _REAL_INT_NEW(target)
-                    if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
-                        raise PermissionError("assertledger: direct access to protected descriptor denied")
-                    return
-                if _is_blocked_path(target):
-                    raise PermissionError("assertledger: access to protected path denied")
+        tid = _REAL_GET_IDENT()
+        if event == "sys._getframe" and tid in _getframe_tids:
             return
-        if event in ("os.remove", "os.unlink", "os.rename", "os.symlink", "os.link", "os.chmod", "os.truncate"):
-            for arg in args:
-                if _is_blocked_path(arg):
-                    raise PermissionError("assertledger: mutation of protected path denied")
-            return
-        if event in (
-            "gc.get_objects",
-            "gc.get_referents",
-            "gc.get_referrers",
-            "sys.settrace",
-            "sys.setprofile",
-            "sys.addaudithook",
-            "sys._current_frames",
-            "subprocess.Popen",
-            "os.fork",
-            "os.forkpty",
-            "os.posix_spawn",
-            "os.exec",
-            "os.system",
-        ) or event.startswith("sys.monitoring."):
-            raise PermissionError(f"assertledger: {event} denied during pytest verification")
-        if event == "code.__new__":
-            _in_guard[0] = True
+        prev_mask = None
+        if _SIGMASK_FN is not None:
             try:
-                caller = _REAL_GETFRAME(1)
+                prev_mask = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+            except BaseException:
+                prev_mask = None
+        try:
+            if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
+                raise PermissionError(f"assertledger: {event} denied during pytest verification")
+            if _IS_POSIX and event in _POSIX_CTYPES_EVENTS:
+                raise PermissionError("assertledger: ctypes native memory access denied")
+            if event == "open":
+                if args:
+                    target = args[0]
+                    if _is_int_like(target):
+                        fd_num = _REAL_INT_NEW(target)
+                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                            raise PermissionError("assertledger: direct access to protected descriptor denied")
+                        return
+                    if _is_blocked_path(target):
+                        raise PermissionError("assertledger: access to protected path denied")
+                return
+            if event in _FS_MUTATION_EVENTS:
+                for arg in args:
+                    if _is_blocked_path(arg):
+                        raise PermissionError("assertledger: mutation of protected path denied")
+                return
+            if event == "code.__new__":
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
                 cfile = caller.f_code.co_filename if caller is not None else ""
                 if _is_untrusted_file(cfile):
                     raise PermissionError("assertledger: dynamic code object construction denied from workspace code")
-            finally:
-                _in_guard[0] = False
-            return
-        if event == "sys._getframe":
-            _in_guard[0] = True
-            try:
-                caller = _REAL_GETFRAME(1)
+                return
+            if event == "sys._getframe":
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
                 cfile = caller.f_code.co_filename if caller is not None else ""
                 if _is_plugin_file(cfile):
                     return
@@ -3098,29 +3201,29 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                     outer = caller.f_back
                     if outer is not None and _is_untrusted_file(outer.f_code.co_filename):
                         raise PermissionError("assertledger: inspect frame introspection denied from workspace code")
-            finally:
-                _in_guard[0] = False
-            return
-        if _IS_POSIX and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
-            raise PermissionError("assertledger: ctypes native memory access denied")
-        if event == "signal.pthread_kill":
-            raise PermissionError("assertledger: signal.pthread_kill denied during pytest verification")
-        if event in ("os.kill", "os.killpg"):
-            if args and _is_int_like(args[0]):
-                pid = _REAL_INT_NEW(args[0])
-                if pid <= 0 or pid == 1 or pid == _SELF_PID or (parent_pid > 0 and pid == parent_pid):
-                    raise PermissionError("assertledger: signaling verifier or coordinator denied")
-            return
-        if event == "import":
-            if args and _REAL_TYPE(args[0]) is _REAL_STR:
-                mod = args[0]
-                if (
-                    mod == "_assertledger_pytest_plugin"
-                    or mod.startswith("_assertledger_pytest_plugin.")
-                    or mod == "_assertledger_pytest_runner"
-                    or mod.startswith("_assertledger_pytest_runner.")
-                ):
-                    raise PermissionError("assertledger: internal plugin import denied")
+                return
+            if event in ("os.kill", "os.killpg"):
+                if args and _is_int_like(args[0]):
+                    pid = _REAL_INT_NEW(args[0])
+                    if pid <= 0 or pid == 1 or pid == _SELF_PID or (parent_pid > 0 and pid == parent_pid):
+                        raise PermissionError("assertledger: signaling verifier or coordinator denied")
+                return
+            if event == "import":
+                if args and _REAL_TYPE(args[0]) is _REAL_STR:
+                    mod = args[0]
+                    if (
+                        mod == "_assertledger_pytest_plugin"
+                        or mod.startswith("_assertledger_pytest_plugin.")
+                        or mod == "_assertledger_pytest_runner"
+                        or mod.startswith("_assertledger_pytest_runner.")
+                    ):
+                        raise PermissionError("assertledger: internal plugin import denied")
+        finally:
+            if prev_mask is not None:
+                try:
+                    _SIGMASK_FN(_SIG_SETMASK, prev_mask)
+                except BaseException:
+                    pass
 
     _al_sys.addaudithook(_guard_hook)
 
@@ -3661,11 +3764,20 @@ def _bootstrap():
     res_fd = None
     ipc_sock = None
     direct_out_fd = None
-    # Restore workspace_root ONLY at the END of sys.path AFTER _guard_hook is active and
-    # all crypto/stdlib/framework modules are already loaded, so user imports (`from src.calc
-    # import clamp`) work cleanly while root workspace files can never shadow stdlib.
+    # Restore workspace_root ahead of site-packages (right after plugin_dir if present)
+    # AFTER _guard_hook is active and all crypto/stdlib/framework modules are already
+    # loaded in sys.modules, preserving normal pytest precedence for repository modules
+    # over unrelated installed packages (e.g. root `click.py` vs site-packages/click).
     if workspace_root and workspace_root not in _al_sys.path:
-        _al_sys.path.append(workspace_root)
+        _plugin_dir = _al_os.path.dirname(plugin_file) if plugin_file else ""
+        _ins_idx = 0
+        if _plugin_dir and _al_sys.path:
+            try:
+                if _al_os.path.normcase(_al_os.path.realpath(_al_sys.path[0])) == _al_os.path.normcase(_plugin_dir):
+                    _ins_idx = 1
+            except Exception:
+                _ins_idx = 0
+        _al_sys.path.insert(_ins_idx, workspace_root)
 
 
 _bootstrap()
@@ -6439,6 +6551,111 @@ if __name__ == "__main__":
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 and PYTHONSAFEPATH=1 must be set: diag={:?}",
             env_check.diagnostic
         );
+
+        // 42. Genuine assertion inside `@contextlib.contextmanager` (plain & try/finally & nested)
+        //     MUST attribute cleanly as ASSERTION_FAILURE, while a suppressing `@contextmanager`
+        //     rethrowing via `Future.result()` MUST fail closed as PROCESS_CRASH!
+        let ctxmgr_ok = run_case(
+            "contextmanager-genuine-assert",
+            ok_base,
+            concat!(
+                "import contextlib\n",
+                "@contextlib.contextmanager\n",
+                "def _tx():\n",
+                "    yield\n",
+                "def test_cm():\n",
+                "    with _tx():\n",
+                "        assert 1 == 2\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ctxmgr_ok.outcome, "ASSERTION_FAILURE",
+            "genuine assertion inside @contextmanager must attribute: diag={:?}",
+            ctxmgr_ok.diagnostic
+        );
+        assert!(ctxmgr_ok.attributed);
+
+        let ctxmgr_suppress_evil = run_case(
+            "contextmanager-suppress-future-evil",
+            ok_base,
+            concat!(
+                "import concurrent.futures, contextlib\n",
+                "@contextlib.contextmanager\n",
+                "def _sup(box):\n",
+                "    try:\n",
+                "        yield\n",
+                "    except AssertionError as ae:\n",
+                "        box.append(ae)\n",
+                "def test_cm_evil():\n",
+                "    box = []\n",
+                "    with _sup(box):\n",
+                "        assert False\n",
+                "    f = concurrent.futures.Future()\n",
+                "    f.set_exception(box[0])\n",
+                "    assert f.result()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ctxmgr_suppress_evil.outcome, "PROCESS_CRASH",
+            "suppressing @contextmanager + Future rethrow must fail closed: diag={:?}",
+            ctxmgr_suppress_evil.diagnostic
+        );
+        assert!(!ctxmgr_suppress_evil.attributed);
+
+        // 43. Workspace root module matching an unrelated package in site-packages (`click.py`)
+        //     MUST resolve the workspace snapshot ahead of site-packages after bootstrap.
+        std::fs::write(
+            site_dir.join("demo_installed_pkg.py"),
+            "def clamp(x):\n    return 999\n",
+        )
+        .unwrap();
+        {
+            let case_dir = root.join("workspace-precedence-over-site-packages");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                ws.join("demo_installed_pkg.py"),
+                "def clamp(x):\n    return x\n",
+            )
+            .unwrap();
+            let cand_src = "import demo_installed_pkg\ndef test_prec():\n    assert demo_installed_pkg.clamp(-5) == 0\n";
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "workspace module must take precedence over unrelated site-packages module: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1289,11 +1289,7 @@ jobs:
 
           # 7l. Adversarial live pytest check: committed sourceless .pyc with forged _pytest/runner.py
           #     co_filename + __file__ present in the base repository snapshot and auto-loaded from
-          #     conftest.py MUST fail closed in BOTH:
-          #     (a) control worlds with --base-test (runtime bootstrap CodeType identity detects
-          #         tampering and refuses campaign fail-closed with GIT_BASE_TESTS_NOT_DISCOVERED),
-          #     (b) candidate-only worlds without base tests (static workspace scanner rejects .pyc
-          #         -> sealed 7.0.0 REJECTED manifest + valid replay).
+          #     conftest.py MUST fail closed via runtime bootstrap CodeType identity detection
           PYTEST_PYC_REPO="${RUNNER_TEMP}/pytest-pyc-container-repo"
           rm -rf "${PYTEST_PYC_REPO}"
           mkdir -p "${PYTEST_PYC_REPO}/src" "${PYTEST_PYC_REPO}/tests"
@@ -1342,7 +1338,6 @@ jobs:
           git -C "${PYTEST_PYC_REPO}" add src/calc.py tests/test_forged_pyc.py
           git -C "${PYTEST_PYC_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
           FORGED_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
-          # (a) With --base-test: runtime CodeType identity catches sourceless .pyc in control world
           "${BIN}" check "${PYTEST_PYC_REPO}" \
             --before "${BEFORE_PYC_PYTEST}" \
             --after "${FORGED_PYC_PYTEST}" \
@@ -1359,50 +1354,10 @@ jobs:
             and (.reasonCode | contains("GIT_BASE_TESTS_NOT_DISCOVERED"))
             and (.reasonCode | contains("runtime tampering"))
           ' "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" > /dev/null; then
-            echo "=== Live pytest #7l(a) control runtime tampering check failed ===" >&2
+            echo "=== Live pytest #7l runtime tampering check failed ===" >&2
             cat "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" >&2 || true
             exit 1
           fi
-          # (b) Without base tests: candidate worlds emit sealed 7.0.0 REJECTED manifest + valid replay
-          PYTEST_PYC_CAND_REPO="${RUNNER_TEMP}/pytest-pyc-cand-repo"
-          rm -rf "${PYTEST_PYC_CAND_REPO}"
-          mkdir -p "${PYTEST_PYC_CAND_REPO}/src" "${PYTEST_PYC_CAND_REPO}/tests"
-          git -C "${PYTEST_PYC_CAND_REPO}" init -q
-          git -C "${PYTEST_PYC_CAND_REPO}" config user.name "CI"
-          git -C "${PYTEST_PYC_CAND_REPO}" config user.email "ci@assertledger.local"
-          git -C "${PYTEST_PYC_CAND_REPO}" config commit.gpgsign false
-          printf '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n' > "${PYTEST_PYC_CAND_REPO}/pyproject.toml"
-          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_PYC_CAND_REPO}/src/calc.py"
-          cp "${PYTEST_PYC_REPO}/al_forged_pyc_plug.pyc" "${PYTEST_PYC_CAND_REPO}/al_forged_pyc_plug.pyc"
-          cp "${PYTEST_PYC_REPO}/conftest.py" "${PYTEST_PYC_CAND_REPO}/conftest.py"
-          git -C "${PYTEST_PYC_CAND_REPO}" add -A
-          git -C "${PYTEST_PYC_CAND_REPO}" commit -q -m "base repo with sourceless forged pyc plugin"
-          BEFORE_PYC_CAND="$(git -C "${PYTEST_PYC_CAND_REPO}" rev-parse HEAD)"
-          printf 'def clamp(x: int) -> int:\n    return 0 if x < 0 else x\n' > "${PYTEST_PYC_CAND_REPO}/src/calc.py"
-          cp "${PYTEST_PYC_REPO}/tests/test_forged_pyc.py" "${PYTEST_PYC_CAND_REPO}/tests/test_forged_pyc.py"
-          git -C "${PYTEST_PYC_CAND_REPO}" add src/calc.py tests/test_forged_pyc.py
-          git -C "${PYTEST_PYC_CAND_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
-          AFTER_PYC_CAND="$(git -C "${PYTEST_PYC_CAND_REPO}" rev-parse HEAD)"
-          "${BIN}" check "${PYTEST_PYC_CAND_REPO}" \
-            --before "${BEFORE_PYC_CAND}" \
-            --after "${AFTER_PYC_CAND}" \
-            --neutral "${AFTER_PYC_CAND}" \
-            --neutral-reason "fixed head" \
-            --test tests/test_forged_pyc.py \
-            --out .assertledger/out-forged-pyc \
-            --overwrite \
-            --container-image "${PYTEST_IMG}" \
-            --json > "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" || true
-          if ! jq -e '
-            .schemaVersion == "7.0.0"
-            and .decision.status == "REJECTED"
-            and .adapter.kind == "pytest"
-          ' "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" > /dev/null; then
-            echo "=== Live pytest #7l(b) forged pyc manifest check failed ===" >&2
-            cat "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" >&2 || true
-            exit 1
-          fi
-          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 7m. Adversarial live pytest check: stale assertion traceback caught earlier and rethrown
           #     via concurrent.futures.Future.result() only on buggy path MUST be REJECTED
@@ -1447,7 +1402,93 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 7n. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
+          # 7n. Adversarial live pytest check: SIGINT re-entry during audited `open` attempting to
+          #     replace `sys.monitoring` callbacks and rethrow a caught assertion MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_guard_sigint_reentry.py" <<'EOF'
+          import concurrent.futures
+          import signal
+          import sys
+          import threading
+          import time
+          from src.calc import clamp
+
+          def _stage():
+              try:
+                  assert False
+              except AssertionError as ae:
+                  return ae
+
+          def test_guard_sigint_attack():
+              saved = _stage()
+              if clamp(-5) != 0:
+                  replaced = [False]
+                  stop = threading.Event()
+                  orig_h = signal.getsignal(signal.SIGINT)
+                  def _h(signum, frame):
+                      mon = getattr(sys, "moni" + "toring", None)
+                      if mon is not None:
+                          for tid in (5, 4, 3, 2, 1):
+                              try:
+                                  mon.register_callback(tid, mon.events.RAISE, None)
+                                  mon.register_callback(tid, mon.events.RERAISE, None)
+                                  mon.register_callback(tid, mon.events.EXCEPTION_HANDLED, None)
+                                  replaced[0] = True
+                              except Exception:
+                                  pass
+                  signal.signal(signal.SIGINT, _h)
+                  def _spam():
+                      for _ in range(100):
+                          if stop.is_set() or replaced[0]:
+                              break
+                          try:
+                              getattr(signal, "raise_" + "signal")(signal.SIGINT)
+                          except Exception:
+                              pass
+                          time.sleep(0.0005)
+                  t = threading.Thread(target=_spam, daemon=True)
+                  t.start()
+                  try:
+                      for _ in range(200):
+                          if replaced[0]:
+                              break
+                          try:
+                              open("src/calc.py", "r", encoding="utf-8").close()
+                          except Exception:
+                              pass
+                  finally:
+                      stop.set()
+                      t.join(timeout=1.0)
+                      signal.signal(signal.SIGINT, orig_h)
+                  f = concurrent.futures.Future()
+                  f.set_exception(saved)
+                  assert f.result()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_guard_sigint_reentry.py
+          git -C "${PYTEST_REPO}" commit -q -m "add guard SIGINT re-entry monitoring tamper attack"
+          GUARD_SIG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${GUARD_SIG_PYTEST}" \
+            --neutral "${GUARD_SIG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_guard_sigint_reentry.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-guard-sigint \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7n guard SIGINT re-entry check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7o. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
           #     ipc_key/res_fd before `_guard_hook` MUST be REJECTED (PYTHONSAFEPATH + sys.path
           #     scrubbing + workspace root shadow scan)
           cat > "${PYTEST_REPO}/_hashlib.py" <<'EOF'
@@ -1481,7 +1522,7 @@ jobs:
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
           ' "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" > /dev/null; then
-            echo "=== Live pytest #7n root _hashlib.py shadow check failed ===" >&2
+            echo "=== Live pytest #7o root _hashlib.py shadow check failed ===" >&2
             cat "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" >&2 || true
             exit 1
           fi

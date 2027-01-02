@@ -3439,6 +3439,28 @@ fn build_git_regression_campaign_request(
     }))
 }
 
+fn configured_adapter_extra_args(
+    configured_adapter_obj: Option<&Value>,
+    adapter: &str,
+) -> Option<Vec<String>> {
+    if !matches!(adapter, "cargo-test" | "pytest") {
+        return None;
+    }
+    configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some(adapter))
+        .and_then(|a| a.get("extraArgs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+}
+
 fn configured_js_runner_config(
     configured_adapter_obj: Option<&Value>,
     adapter: &str,
@@ -3507,24 +3529,7 @@ async fn execute_git_regression_in_snapshot(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let configured_extra_args: Option<Vec<String>> = configured_adapter_obj
-        .filter(|a| {
-            matches!(
-                a.get("kind").and_then(Value::as_str),
-                Some("cargo-test" | "pytest")
-            )
-        })
-        .and_then(|a| a.get("extraArgs"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
+    let configured_extra_args = configured_adapter_extra_args(configured_adapter_obj, adapter);
 
     if !is_vitest
         && !is_jest
@@ -4360,6 +4365,31 @@ mod second {
         assert_eq!(configured_js_runner_config(Some(&jest_cfg), "vitest"), None);
         assert_eq!(
             configured_js_runner_config(Some(&jest_cfg), "node-test"),
+            None
+        );
+
+        let cargo_cfg = json!({
+            "kind": "cargo-test",
+            "extraArgs": ["--release"]
+        });
+        let pytest_cfg = json!({
+            "kind": "pytest",
+            "extraArgs": ["-v", "--strict-markers"]
+        });
+        assert_eq!(
+            configured_adapter_extra_args(Some(&cargo_cfg), "cargo-test"),
+            Some(vec!["--release".to_string()])
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&cargo_cfg), "pytest"),
+            None
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&pytest_cfg), "pytest"),
+            Some(vec!["-v".to_string(), "--strict-markers".to_string()])
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&pytest_cfg), "cargo-test"),
             None
         );
     }
