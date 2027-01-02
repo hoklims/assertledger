@@ -480,6 +480,24 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "conftest pytest_report_teststatus hijack",
         ),
         (
+            "def forge(path):\n    exec(compile('assert False', path, 'exec'))\n",
+            false,
+            false,
+            "dynamic compile/exec in non-candidate helper module",
+        ),
+        (
+            "import builtins as b\ndef forge(path):\n    b.compile('assert False', path, 'exec')\n",
+            false,
+            false,
+            "builtins-qualified compile in non-candidate helper module",
+        ),
+        (
+            "def run_eval(expr):\n    return eval(expr)\n",
+            false,
+            false,
+            "bare eval in non-candidate helper module",
+        ),
+        (
             "\u{FF21}ssertionError = TypeError\n",
             false,
             true,

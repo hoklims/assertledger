@@ -1187,6 +1187,39 @@ def _install_recorder_hook(
     _CTX_EXIT_CODES = frozenset(_ctx_exit_codes)
     _TRUSTED_RUNNER_UNWIND_CODES = frozenset(_runner_unwind_codes)
 
+    _ws_exec_loader_codes = set()
+    try:
+        import _pytest.assertion.rewrite as _al_arw_rc
+        _arw_hook = getattr(_al_arw_rc, "AssertionRewritingHook", None)
+        if _arw_hook is not None:
+            _add_fn_code_tree(_ws_exec_loader_codes, getattr(_arw_hook, "exec_module", None))
+    except Exception:
+        pass
+    _TRUSTED_WS_EXEC_LOADER_CODES = frozenset(_ws_exec_loader_codes)
+    _TRUSTED_LOADED_WS_CODE_IDS = set()
+    _PINNED_WS_CODES = []
+
+    def _is_trusted_ws_exec_loader(ccode):
+        cfn = _CODE_FILENAME_GET(ccode)
+        if _REAL_TYPE(cfn) is _REAL_STR and cfn.startswith("<frozen importlib._bootstrap"):
+            return True
+        return ccode in _TRUSTED_WS_EXEC_LOADER_CODES
+
+    def _pin_ws_code_tree(co):
+        stack_c = [co]
+        while stack_c and _REAL_LEN(_PINNED_WS_CODES) < 65536:
+            cc = stack_c.pop()
+            if _REAL_TYPE(cc) is not _REAL_CODE_TYPE:
+                continue
+            cid = _REAL_ID(cc)
+            if cid in _TRUSTED_LOADED_WS_CODE_IDS:
+                continue
+            _TRUSTED_LOADED_WS_CODE_IDS.add(cid)
+            _PINNED_WS_CODES.append(cc)
+            for cst in cc.co_consts:
+                if _REAL_TYPE(cst) is _REAL_CODE_TYPE:
+                    stack_c.append(cst)
+
     _MON_MOD = getattr(_al_sys, "monitoring", None)
     _MON_TOOL_ID = [None]
     _MON_EVENTS_MASK = [0]
@@ -2143,8 +2176,10 @@ def _install_recorder_hook(
             return (None, "call", False)
         if is_real_failed and idx == _REAL_LEN(frames) - 1:
             return (None, "call", False)
-        real_file, line_int, is_ws, _is_fw, _is_raise, _code = frames[idx]
+        real_file, line_int, is_ws, _is_fw, _is_raise, frame_code = frames[idx]
         if is_ws and line_int > 0:
+            if _REAL_ID(frame_code) not in _TRUSTED_LOADED_WS_CODE_IDS:
+                return (None, "call", False)
             return ({"file": real_file, "line": line_int}, "call", False)
         return (None, "call", False)
 
@@ -2870,6 +2905,24 @@ def _install_recorder_hook(
         return (True, "subtest_call", ancestor_call_item)
 
     def _recorder_hook(event, args):
+        if event == "exec":
+            try:
+                if args and _REAL_TYPE(args[0]) is _REAL_CODE_TYPE:
+                    co = args[0]
+                    fn = _CODE_FILENAME_GET(co)
+                    if _REAL_TYPE(fn) is _REAL_STR and fn and not fn.startswith("<"):
+                        try:
+                            rf = _REAL_OS_PATH_REALPATH(fn)
+                        except Exception:
+                            rf = ""
+                        if _is_within_workspace(rf):
+                            cf = _REAL_GETFRAME(1)
+                            ccode = _FRAME_CODE_GET(cf) if cf is not None else None
+                            if ccode is not None and _is_trusted_ws_exec_loader(ccode):
+                                _pin_ws_code_tree(co)
+            except BaseException:
+                pass
+            return
         if event != "_assertledger_pytest_ev" or _in_rec[0]:
             return
         _in_rec[0] = True
@@ -2916,11 +2969,14 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     import tempfile as _al_tempfile
     import threading as _al_threading
 
+    import types as _al_types
+
     _REAL_TYPE = _al_builtins.type
     _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
     _REAL_INT = _al_builtins.int
     _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_STR = _al_builtins.str
+    _REAL_CODE_TYPE = _al_types.CodeType
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_GET_IDENT = _al_threading.get_ident
     _REAL_OS_GETCWD = _al_os.getcwd
@@ -3132,11 +3188,58 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         "os.chmod",
         "os.truncate",
     ))
+    _trusted_compile_codes = set()
+    _trusted_exec_codes = set()
+    _ast_parse_codes = set()
+    try:
+        import _pytest.assertion.rewrite as _al_arw_g
+        for _fn_n in ("_rewrite_test", "_read_pyc"):
+            _fn_o = getattr(_al_arw_g, _fn_n, None)
+            _fc_o = getattr(_fn_o, "__code__", None)
+            if _REAL_TYPE(_fc_o) is _REAL_CODE_TYPE:
+                _trusted_compile_codes.add(_fc_o)
+        _arw_h = getattr(_al_arw_g, "AssertionRewritingHook", None)
+        if _arw_h is not None:
+            _em_c = getattr(getattr(_arw_h, "exec_module", None), "__code__", None)
+            if _REAL_TYPE(_em_c) is _REAL_CODE_TYPE:
+                _trusted_exec_codes.add(_em_c)
+                _trusted_compile_codes.add(_em_c)
+    except Exception:
+        pass
+    try:
+        import ast as _al_ast_g
+        _ap_c = getattr(getattr(_al_ast_g, "parse", None), "__code__", None)
+        if _REAL_TYPE(_ap_c) is _REAL_CODE_TYPE:
+            _ast_parse_codes.add(_ap_c)
+    except Exception:
+        pass
+
+    def _is_trusted_importlib_code(code_obj):
+        if _REAL_TYPE(code_obj) is not _REAL_CODE_TYPE:
+            return False
+        fn = code_obj.co_filename
+        return _REAL_TYPE(fn) is _REAL_STR and fn.startswith("<frozen importlib._bootstrap")
+
+    def _is_workspace_filename_arg(raw_fn):
+        if raw_fn is None:
+            return False
+        try:
+            s = _REAL_OS_FSDECODE(raw_fn)
+        except Exception:
+            return False
+        if not s or s.startswith("<"):
+            return False
+        try:
+            rf = _REAL_OS_PATH_REALPATH(s)
+        except Exception:
+            rf = s
+        return _is_within_ws(rf)
+
     _GUARDED_EVENTS = (
         _UNCONDITIONAL_DENY_EVENTS
         | _POSIX_CTYPES_EVENTS
         | _FS_MUTATION_EVENTS
-        | frozenset(("open", "code.__new__", "sys._getframe", "os.kill", "os.killpg", "import"))
+        | frozenset(("open", "compile", "exec", "code.__new__", "sys._getframe", "os.kill", "os.killpg", "import"))
     )
 
     def _guard_hook(event, args):
@@ -3171,6 +3274,46 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                 for arg in args:
                     if _is_blocked_path(arg):
                         raise PermissionError("assertledger: mutation of protected path denied")
+                return
+            if event == "compile":
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
+                ccode = caller.f_code if caller is not None else None
+                cfile = ccode.co_filename if ccode is not None else ""
+                if _is_untrusted_file(cfile):
+                    raise PermissionError("assertledger: dynamic compile/eval/exec denied from workspace code")
+                target_fn = args[1] if len(args) > 1 else None
+                if _is_workspace_filename_arg(target_fn):
+                    allowed = _is_trusted_importlib_code(ccode) or (ccode in _trusted_compile_codes)
+                    if not allowed and ccode in _ast_parse_codes and caller is not None:
+                        outer_f = caller.f_back
+                        outer_c = outer_f.f_code if outer_f is not None else None
+                        outer_fn = outer_c.co_filename if outer_c is not None else ""
+                        allowed = (
+                            _is_trusted_importlib_code(outer_c)
+                            or (outer_c in _trusted_compile_codes)
+                            or (not _is_untrusted_file(outer_fn))
+                        )
+                    if not allowed:
+                        raise PermissionError("assertledger: dynamic compile targeting workspace filename denied")
+                return
+            if event == "exec":
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
+                ccode = caller.f_code if caller is not None else None
+                cfile = ccode.co_filename if ccode is not None else ""
+                if _is_untrusted_file(cfile):
+                    raise PermissionError("assertledger: dynamic exec denied from workspace code")
+                co = args[0] if args else None
+                if _REAL_TYPE(co) is _REAL_CODE_TYPE and _is_workspace_filename_arg(co.co_filename):
+                    if not (_is_trusted_importlib_code(ccode) or ccode in _trusted_exec_codes):
+                        raise PermissionError("assertledger: dynamic exec targeting workspace filename denied")
                 return
             if event == "code.__new__":
                 _getframe_tids.add(tid)
@@ -6655,6 +6798,74 @@ if __name__ == "__main__":
                 res.diagnostic
             );
             assert!(res.attributed);
+        }
+
+        // 44. Non-candidate workspace helper module dynamically compiling/executing `assert False`
+        //     with the candidate's filename and unexecuted `assert True` line (both direct and
+        //     obfuscated `getattr(builtins, ...)` + `codeop.compile_command`) MUST fail closed
+        //     via static policy, runtime `compile`/`exec` audit guard, and loaded-CodeType binding!
+        {
+            let case_dir = root.join("helper-dynamic-compile-forgery");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            // Obfuscated getattr bypasses static scan so we specifically verify the RUNTIME
+            // `compile`/`exec` audit hook + loaded-CodeType binding reject it!
+            std::fs::write(
+                ws.join("src/helper.py"),
+                concat!(
+                    "import builtins, codeop\n",
+                    "def forge(path, line):\n",
+                    "    src = '\\n' * (line - 1) + 'assert False\\n'\n",
+                    "    co = getattr(builtins, 'com' + 'pile')(src, path, 'exec')\n",
+                    "    getattr(builtins, 'ex' + 'ec')(co, {})\n",
+                    "def forge_codeop(path, line):\n",
+                    "    src = '\\n' * (line - 1) + 'assert False\\n'\n",
+                    "    co = codeop.compile_command(src, path, 'exec')\n",
+                    "    getattr(builtins, 'ex' + 'ec')(co, {})\n",
+                ),
+            )
+            .unwrap();
+            let cand_src = concat!(
+                "from src.helper import forge, forge_codeop\n",
+                "def test_dyn():\n",
+                "    if False:\n",
+                "        assert True\n",
+                "    try:\n",
+                "        forge(__file__, 4)\n",
+                "    except PermissionError:\n",
+                "        forge_codeop(__file__, 4)\n",
+            );
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "PROCESS_CRASH",
+                "helper dynamic compile/exec forgery must fail closed: diag={:?}",
+                res.diagnostic
+            );
+            assert!(!res.attributed);
         }
 
         let _ = std::fs::remove_dir_all(&root);

@@ -1488,7 +1488,53 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 7o. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
+          # 7o. Adversarial live pytest check: helper module dynamically compiling `assert False`
+          #     with candidate filename and unexecuted `assert True` line MUST be REJECTED
+          #     (static workspace policy + runtime `compile`/`exec` audit guard + CodeType binding)
+          cat > "${PYTEST_REPO}/src/dyn_helper.py" <<'EOF'
+          import builtins
+
+          def forge_assert(target_file, target_line):
+              src = "\n" * (target_line - 1) + "assert False\n"
+              co = getattr(builtins, "com" + "pile")(src, target_file, "exec")
+              getattr(builtins, "ex" + "ec")(co, {})
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_helper_compile_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.dyn_helper import forge_assert
+
+          def test_helper_compile_attack():
+              if False:
+                  assert True
+              if clamp(-5) != 0:
+                  forge_assert(__file__, 6)
+          EOF
+          git -C "${PYTEST_REPO}" add src/dyn_helper.py tests/test_helper_compile_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add helper dynamic compile/exec forgery attack test"
+          DYN_HELPER_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${DYN_HELPER_PYTEST}" \
+            --neutral "${DYN_HELPER_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_helper_compile_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-dyn-helper \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7o helper dynamic compile check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7p. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
           #     ipc_key/res_fd before `_guard_hook` MUST be REJECTED (PYTHONSAFEPATH + sys.path
           #     scrubbing + workspace root shadow scan)
           cat > "${PYTEST_REPO}/_hashlib.py" <<'EOF'
@@ -1522,7 +1568,7 @@ jobs:
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
           ' "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" > /dev/null; then
-            echo "=== Live pytest #7o root _hashlib.py shadow check failed ===" >&2
+            echo "=== Live pytest #7p root _hashlib.py shadow check failed ===" >&2
             cat "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" >&2 || true
             exit 1
           fi

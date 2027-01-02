@@ -980,15 +980,20 @@ fn is_forbidden_dynamic_exec_at(
     let Some(tok) = tokens.get(i) else {
         return false;
     };
-    if (is_conftest || is_candidate)
-        && matches!(
-            tok.text.as_str(),
-            "exec" | "eval" | "compile" | "__import__"
-        )
-        && !(i > 0 && tokens.get(i - 1).is_some_and(|p| p.text == "."))
-        && tokens.get(i + 1).is_some_and(|n| n.text == "(")
+    if matches!(
+        tok.text.as_str(),
+        "exec" | "eval" | "compile" | "__import__"
+    ) && tokens.get(i + 1).is_some_and(|n| n.text == "(")
     {
-        return true;
+        let bare_call = !(i > 0 && tokens.get(i - 1).is_some_and(|p| p.text == "."));
+        let via_builtins = i >= 2
+            && tokens.get(i - 1).is_some_and(|p| p.text == ".")
+            && tokens
+                .get(i - 2)
+                .is_some_and(|p| aliases.builtins_names.contains(&p.text));
+        if bare_call || via_builtins {
+            return true;
+        }
     }
     if tok.text == "import_module"
         && i >= 2
