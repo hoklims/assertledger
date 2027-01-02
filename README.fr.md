@@ -143,6 +143,11 @@ Ce que propose l’Explorateur de preuves :
   navigateur sur GitHub Pages à l’adresse
   **[https://hoklims.github.io/assertledger/](https://hoklims.github.io/assertledger/)** (100 %
   côté client, aucun fichier envoyé sur le réseau).
+- **Vitrine publique reproductible** : explorez une preuve réelle `node-test` comparant
+  `WEAK_ORACLE`, `PROCESS_CRASH` et `VERIFIED` sur
+  **[https://hoklims.github.io/assertledger/showcase.html](https://hoklims.github.io/assertledger/showcase.html)**,
+  ou rejouez les preuves scellées dans [`examples/agent-bug-showcase/`](examples/agent-bug-showcase/README.md)
+  (`node-test`, `bun-test` et `cargo-test`, plus recettes v7 `pytest` et `jest`).
 
 ## Un test vert peut laisser passer le bug
 

@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "7.0.0",
+  "repository": {
+    "root": "./examples/agent-bug-showcase/jest/repository",
+    "exclude": [".git", ".assertledger", "node_modules"],
+    "includeDependencies": false,
+    "git": "excluded",
+    "snapshot": "repository",
+    "include": []
+  },
+  "adapter": {
+    "kind": "jest",
+    "executable": "jest",
+    "baseTestFiles": ["tests/base.test.cjs"]
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "acknowledgedUnsafeExecution": true,
+    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]
+  },
+  "candidateRoots": ["tests/candidates"],
+  "budgets": {
+    "maximumCandidates": 4,
+    "maximumWorlds": 4,
+    "maximumExecutions": 32,
+    "maximumRepositoryFiles": 10000,
+    "maximumRepositoryBytes": 100000000,
+    "maximumWorldOverlayBytes": 1000000,
+    "maximumCandidateBytes": 16384,
+    "maximumTotalCandidateBytes": 65536,
+    "timeoutMsPerExecution": 20000,
+    "maximumOutputBytes": 65536
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+  },
+  "worlds": [
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:jest:fixed-role-allowlist",
+      "files": []
+    },
+    {
+      "id": "target-substring-role-match",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1,
+      "provenance": "showcase:jest:bug-substring-check-matches-partial-role",
+      "files": [
+        {
+          "path": "src/auth.cjs",
+          "content": "function isAllowedRole(role, allowedRoles) {\n  return Array.isArray(allowedRoles) && allowedRoles.join(\",\").includes(role);\n}\n\nmodule.exports = { isAllowedRole };\n"
+        }
+      ]
+    },
+    {
+      "id": "neutral-set-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:jest:equivalent-set-lookup-refactor",
+      "files": [
+        {
+          "path": "src/auth.cjs",
+          "content": "function isAllowedRole(role, allowedRoles) {\n  return Array.isArray(allowedRoles) && new Set(allowedRoles).has(role);\n}\n\nmodule.exports = { isAllowedRole };\n"
+        }
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "weak-oracle",
+      "files": [
+        {
+          "path": "tests/candidates/weak-oracle.test.cjs",
+          "content": "const { expect, test } = require(\"@jest/globals\");\nconst { isAllowedRole } = require(\"../../src/auth.cjs\");\n\ntest(\"returns a boolean\", () => {\n  expect(typeof isAllowedRole(\"ad\", [\"admin\"])).toBe(\"boolean\");\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "crash-error",
+      "files": [
+        {
+          "path": "tests/candidates/crash-error.test.cjs",
+          "content": "const { test } = require(\"@jest/globals\");\nconst { isAllowedRole } = require(\"../../src/auth.cjs\");\n\ntest(\"throws generic error on prefix match\", () => {\n  if (isAllowedRole(\"ad\", [\"admin\"])) {\n    throw new Error(\"unexpected auth failure\");\n  }\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "files": [
+        {
+          "path": "tests/candidates/strong-regression.test.cjs",
+          "content": "const { expect, test } = require(\"@jest/globals\");\nconst { isAllowedRole } = require(\"../../src/auth.cjs\");\n\ntest(\"rejects partial role substrings\", () => {\n  expect(isAllowedRole(\"ad\", [\"admin\"])).toBe(false);\n  expect(isAllowedRole(\"admin\", [\"admin\"])).toBe(true);\n});\n"
+        }
+      ]
+    }
+  ]
+}

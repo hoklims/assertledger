@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "7.0.0",
+  "repository": {
+    "root": "./examples/agent-bug-showcase/pytest/repository",
+    "exclude": [".git", ".assertledger", "__pycache__", ".pytest_cache"],
+    "includeDependencies": false,
+    "git": "excluded",
+    "snapshot": "repository",
+    "include": []
+  },
+  "adapter": {
+    "kind": "pytest",
+    "executable": "pytest",
+    "baseTestFiles": ["tests/test_base.py"]
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "acknowledgedUnsafeExecution": true,
+    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]
+  },
+  "candidateRoots": ["tests/candidates"],
+  "budgets": {
+    "maximumCandidates": 4,
+    "maximumWorlds": 4,
+    "maximumExecutions": 32,
+    "maximumRepositoryFiles": 10000,
+    "maximumRepositoryBytes": 100000000,
+    "maximumWorldOverlayBytes": 1000000,
+    "maximumCandidateBytes": 16384,
+    "maximumTotalCandidateBytes": 65536,
+    "timeoutMsPerExecution": 20000,
+    "maximumOutputBytes": 65536
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+  },
+  "worlds": [
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:pytest:fixed-csv-whitespace-trim",
+      "files": []
+    },
+    {
+      "id": "target-missing-strip",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1,
+      "provenance": "showcase:pytest:bug-keeps-surrounding-whitespace",
+      "files": [
+        {
+          "path": "csv_utils.py",
+          "content": "def split_csv_row(line: str) -> list[str]:\n    return line.split(\",\")\n"
+        }
+      ]
+    },
+    {
+      "id": "neutral-map-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:pytest:equivalent-map-strip-refactor",
+      "files": [
+        {
+          "path": "csv_utils.py",
+          "content": "def split_csv_row(line: str) -> list[str]:\n    return list(map(str.strip, line.split(\",\")))\n"
+        }
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "weak-oracle",
+      "files": [
+        {
+          "path": "tests/candidates/test_weak_oracle.py",
+          "content": "from csv_utils import split_csv_row\n\n\ndef test_returns_three_cells() -> None:\n    assert len(split_csv_row(\"a, b, c\")) == 3\n"
+        }
+      ]
+    },
+    {
+      "id": "crash-error",
+      "files": [
+        {
+          "path": "tests/candidates/test_crash_error.py",
+          "content": "from csv_utils import split_csv_row\n\n\ndef test_raises_generic_runtime_error() -> None:\n    if split_csv_row(\"a, b, c\") != [\"a\", \"b\", \"c\"]:\n        raise RuntimeError(\"unexpected parser failure\")\n"
+        }
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "files": [
+        {
+          "path": "tests/candidates/test_strong_regression.py",
+          "content": "from csv_utils import split_csv_row\n\n\ndef test_trims_surrounding_spaces_around_cells() -> None:\n    assert split_csv_row(\"a, b , c \") == [\"a\", \"b\", \"c\"]\n"
+        }
+      ]
+    }
+  ]
+}

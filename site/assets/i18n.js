@@ -9,6 +9,7 @@ export const FR = {
   "nav.aria": "Navigation principale",
   "nav.bench": "Banc",
   "nav.tamper": "Tamper Lab",
+  "nav.showcase": "Vitrine",
   "nav.install": "Installation",
   "lang.aria": "Langue",
 
@@ -58,6 +59,7 @@ export const FR = {
     "Expression impossible à évaluer. Vérifiez la syntaxe JavaScript et relancez le banc.",
 
   "tamper.title": "Essayez de falsifier la preuve.",
+  "tamper.showcaseLink": "Preuve réelle (vitrine)",
   "tamper.lead":
     "Chaque manifeste est scellé par des empreintes SHA-256 canoniques UTF-16 et un replay pur à 6 gates. Cliquez sur une valeur encadrée pour la falsifier, ou déposez votre propre manifest.json local.",
 

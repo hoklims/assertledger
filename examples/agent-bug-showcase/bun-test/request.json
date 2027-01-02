@@ -1,0 +1,106 @@
+{
+  "schemaVersion": "6.0.0",
+  "repository": {
+    "root": "./examples/agent-bug-showcase/bun-test/repository",
+    "exclude": [".git", ".assertledger", "node_modules"],
+    "includeDependencies": false,
+    "git": "excluded",
+    "snapshot": "repository",
+    "include": []
+  },
+  "adapter": {
+    "kind": "bun-test",
+    "executable": "bun",
+    "baseTestFiles": ["tests/base.test.ts"]
+  },
+  "isolation": {
+    "kind": "trusted-local",
+    "acknowledgedUnsafeExecution": true,
+    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]
+  },
+  "candidateRoots": ["tests/candidates"],
+  "budgets": {
+    "maximumCandidates": 4,
+    "maximumWorlds": 4,
+    "maximumExecutions": 32,
+    "maximumRepositoryFiles": 10000,
+    "maximumRepositoryBytes": 100000000,
+    "maximumWorldOverlayBytes": 1000000,
+    "maximumCandidateBytes": 16384,
+    "maximumTotalCandidateBytes": 65536,
+    "timeoutMsPerExecution": 20000,
+    "maximumOutputBytes": 65536
+  },
+  "policy": {
+    "policyVersion": "1.0.0",
+    "requiredAttempts": 2,
+    "minimumTargetWeightPermille": 1000,
+    "maximumSelectedCandidates": 1,
+    "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+  },
+  "worlds": [
+    {
+      "id": "reference",
+      "kind": "REFERENCE",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:bun-test:fixed-slug-normalization",
+      "files": []
+    },
+    {
+      "id": "target-uncollapsed-hyphens",
+      "kind": "TARGET",
+      "required": true,
+      "weight": 1,
+      "provenance": "showcase:bun-test:bug-leaves-repeated-and-trailing-hyphens",
+      "files": [
+        {
+          "path": "src/slug.ts",
+          "content": "export function normalizeSlug(input: string): string {\n  return input\n    .trim()\n    .toLowerCase()\n    .replace(/[^a-z0-9]/g, \"-\");\n}\n"
+        }
+      ]
+    },
+    {
+      "id": "neutral-loop-refactor",
+      "kind": "NEUTRAL",
+      "required": true,
+      "weight": 0,
+      "provenance": "showcase:bun-test:equivalent-split-filter-refactor",
+      "files": [
+        {
+          "path": "src/slug.ts",
+          "content": "export function normalizeSlug(input: string): string {\n  return input\n    .trim()\n    .toLowerCase()\n    .split(/[^a-z0-9]+/)\n    .filter((part) => part.length > 0)\n    .join(\"-\");\n}\n"
+        }
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "id": "weak-oracle",
+      "files": [
+        {
+          "path": "tests/candidates/weak-oracle.test.ts",
+          "content": "import { expect, test } from \"bun:test\";\nimport { normalizeSlug } from \"../../src/slug.ts\";\n\ntest(\"returns a non-empty lowercase string\", () => {\n  const slug = normalizeSlug(\"Hello, World!\");\n  expect(slug.length > 0).toBe(true);\n  expect(slug).toBe(slug.toLowerCase());\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "crash-error",
+      "files": [
+        {
+          "path": "tests/candidates/crash-error.test.ts",
+          "content": "import { test } from \"bun:test\";\nimport { normalizeSlug } from \"../../src/slug.ts\";\n\ntest(\"throws generic error on uncollapsed slug\", () => {\n  if (normalizeSlug(\"Hello, World!\") !== \"hello-world\") {\n    throw new Error(\"unexpected slug mismatch\");\n  }\n});\n"
+        }
+      ]
+    },
+    {
+      "id": "strong-regression",
+      "files": [
+        {
+          "path": "tests/candidates/strong-regression.test.ts",
+          "content": "import { expect, test } from \"bun:test\";\nimport { normalizeSlug } from \"../../src/slug.ts\";\n\ntest(\"collapses punctuation runs and trims edge hyphens\", () => {\n  expect(normalizeSlug(\"Hello, World!\")).toBe(\"hello-world\");\n  expect(normalizeSlug(\"  --API v2-- \")).toBe(\"api-v2\");\n});\n"
+        }
+      ]
+    }
+  ]
+}
