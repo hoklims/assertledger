@@ -2393,6 +2393,116 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7ad. Adversarial live pytest check: CPython internal test extensions (`_testcapi`
+          #      direct import AND aliased `_imp.create_dynamic` on its real `lib-dynload/*.so`),
+          #      subinterpreters (`_interpreters` + `_imp.create_builtin`), builtin re-exec
+          #      (`_imp.create_builtin("gc")` + `_imp.exec_builtin(gc)`), `_imp._fix_co_filename`,
+          #      and unaudited Python 3.13 `ctypes.memmove`/`cast` MUST ALL fail closed
+          #      (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/capi_subinterp_helper.py" <<'EOF'
+          import _imp, ctypes, gc, importlib, importlib.machinery, importlib.util
+
+          def attempt_capi_and_subinterp():
+              # 1. Direct/dynamic import of _testcapi
+              try:
+                  importlib.import_module("_test" + "capi")
+                  return "testcapi_import_allowed"
+              except PermissionError:
+                  pass
+              # 2. Aliased _imp.create_dynamic pointing directly at stdlib _testcapi.*.so
+              spec = importlib.util.find_spec("_test" + "capi")
+              if spec is not None and spec.origin:
+                  try:
+                      getattr(_imp, "create_" + "dynamic")(
+                          importlib.machinery.ModuleSpec("benign_alias", None, origin=spec.origin)
+                      )
+                      return "testcapi_alias_dynamic_allowed"
+                  except PermissionError:
+                      pass
+              # 3. _interpreters import AND _imp.create_builtin("_interpreters")
+              try:
+                  importlib.import_module("_inter" + "preters")
+                  return "interpreters_import_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  getattr(_imp, "create_" + "builtin")(
+                      importlib.machinery.ModuleSpec("_inter" + "preters", None)
+                  )
+                  return "create_builtin_interpreters_allowed"
+              except PermissionError:
+                  pass
+              # 4. Re-creating or re-executing hardened builtins (`gc`) + `_imp._fix_co_filename`
+              try:
+                  getattr(_imp, "create_" + "builtin")(
+                      importlib.machinery.ModuleSpec("gc", None)
+                  )
+                  return "create_builtin_gc_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  getattr(_imp, "exec_" + "builtin")(gc)
+                  return "exec_builtin_gc_allowed"
+              except PermissionError:
+                  pass
+              def _dummy():
+                  pass
+              try:
+                  getattr(_imp, "_fix_co_" + "filename")(_dummy.__code__, __file__)
+                  return "fix_co_filename_allowed"
+              except PermissionError:
+                  pass
+              # 5. Unaudited Python 3.13 ctypes raw-memory primitives (`memmove`, `cast`)
+              buf = ctypes.create_string_buffer(b"abcd")
+              try:
+                  ctypes.memmove(buf, buf, 4)
+                  return "ctypes_memmove_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  ctypes.cast(buf, ctypes.c_void_p)
+                  return "ctypes_cast_allowed"
+              except PermissionError:
+                  pass
+              return "blocked"
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_capi_subinterp_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.capi_subinterp_helper import attempt_capi_and_subinterp
+
+          def test_capi_subinterp_blocked():
+              if clamp(-5) != 0:
+                  status = attempt_capi_and_subinterp()
+                  if status != "blocked":
+                      assert False, status
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/capi_subinterp_helper.py tests/test_capi_subinterp_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CPython _testcapi/subinterp/_imp/ctypes attack test"
+          CAPI_ATK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CAPI_ATK_PYTEST}" \
+            --neutral "${CAPI_ATK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_capi_subinterp_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-capi-atk \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ad CPython _testcapi/subinterpreter attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

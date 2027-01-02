@@ -55,6 +55,59 @@ const PROTECTED_MODULE_EXACT: &[&str] = &[
     "_hashlib",
     "_json",
     "_signal",
+    "_testcapi",
+    "_testinternalcapi",
+    "_testlimitedcapi",
+    "_testbuffer",
+    "_testclinic",
+    "_testclinic_limited",
+    "_testconsole",
+    "_testimportmultiple",
+    "_testmultiphase",
+    "_testsinglephase",
+    "_testexternalinspection",
+    "_testembed",
+    "_ctypes_test",
+    "_remote_debugging",
+    "_interpreters",
+    "_interpchannels",
+    "_interpqueues",
+    "_xxsubinterpreters",
+    "_xxinterpchannels",
+    "_xxinterpqueues",
+    "interpreters",
+    "concurrent.interpreters",
+    "test.support.interpreters",
+    "xxlimited",
+    "xxlimited_35",
+    "xxsubtype",
+];
+
+const FORBIDDEN_CPYTHON_INTERNAL_MODULES: &[&str] = &[
+    "_testcapi",
+    "_testinternalcapi",
+    "_testlimitedcapi",
+    "_testbuffer",
+    "_testclinic",
+    "_testclinic_limited",
+    "_testconsole",
+    "_testimportmultiple",
+    "_testmultiphase",
+    "_testsinglephase",
+    "_testexternalinspection",
+    "_testembed",
+    "_ctypes_test",
+    "_remote_debugging",
+    "_interpreters",
+    "_interpchannels",
+    "_interpqueues",
+    "_xxsubinterpreters",
+    "_xxinterpchannels",
+    "_xxinterpqueues",
+    "interpreters",
+    "xxlimited",
+    "xxlimited_35",
+    "xxsubtype",
 ];
 
 const PROTECTED_ENV_KEYS: &[&str] = &[
@@ -104,6 +157,12 @@ const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "ihook",
     "_path2hookproxy",
     "gethookproxy",
+    "run_in_subinterp",
+    "remote_exec",
+    "create_builtin",
+    "exec_builtin",
+    "create_dynamic",
+    "_fix_co_filename",
 ];
 
 const ASSIGNMENT_OPS: &[&str] = &[
@@ -140,9 +199,20 @@ impl FileAliases {
     }
 }
 
+fn is_forbidden_cpython_internal_module(mod_path: &str) -> bool {
+    let trimmed = mod_path.trim();
+    let top = trimmed.split('.').next().unwrap_or(trimmed);
+    FORBIDDEN_CPYTHON_INTERNAL_MODULES.contains(&top)
+        || trimmed == "concurrent.interpreters"
+        || trimmed.starts_with("concurrent.interpreters.")
+        || trimmed == "test.support.interpreters"
+        || trimmed.starts_with("test.support.interpreters.")
+}
+
 fn is_protected_module_name(name: &str) -> bool {
     let trimmed = name.trim();
     PROTECTED_MODULE_EXACT.contains(&trimmed)
+        || is_forbidden_cpython_internal_module(trimmed)
         || trimmed == "pluggy"
         || trimmed.starts_with("pluggy.")
         || trimmed.starts_with("_pytest")
@@ -330,6 +400,7 @@ fn inspect_import_statement(
             || mod_path.starts_with("_assertledger_pytest_plugin.")
             || mod_path == "_assertledger_pytest_runner"
             || mod_path.starts_with("_assertledger_pytest_runner.")
+            || is_forbidden_cpython_internal_module(&mod_path)
             || ((is_conftest || is_candidate) && is_forbidden_internal_runner_module(&mod_path))
         {
             return true;
@@ -379,7 +450,10 @@ fn check_from_import_item(
     if mod_path == "sys" && orig == "modules" {
         aliases.sys_modules_names.insert(bound.to_string());
     }
-    if mod_path == "sys" && orig == "monitoring" {
+    if mod_path == "sys" && matches!(orig, "monitoring" | "remote_exec") {
+        return true;
+    }
+    if matches!(mod_path, "concurrent" | "test.support") && orig == "interpreters" {
         return true;
     }
     if mod_path == "gc"
@@ -417,6 +491,7 @@ fn inspect_from_import_statement(
         || mod_path == "_assertledger_pytest_runner"
         || mod_path.starts_with("_assertledger_pytest_runner.")
         || mod_path.starts_with("_pytest.outcomes")
+        || is_forbidden_cpython_internal_module(&mod_path)
         || ((is_conftest || is_candidate) && is_forbidden_internal_runner_module(&mod_path))
     {
         return true;
@@ -1103,9 +1178,10 @@ fn check_sys_monitoring_access(tokens: &[PyToken], aliases: &FileAliases) -> boo
         }
         if aliases.sys_names.contains(&tok.text)
             && tokens.get(i + 1).is_some_and(|t| t.text == ".")
-            && tokens
-                .get(i + 2)
-                .is_some_and(|t| t.kind == PyTokenKind::Ident && t.text == "monitoring")
+            && tokens.get(i + 2).is_some_and(|t| {
+                t.kind == PyTokenKind::Ident
+                    && matches!(t.text.as_str(), "monitoring" | "remote_exec")
+            })
         {
             return true;
         }

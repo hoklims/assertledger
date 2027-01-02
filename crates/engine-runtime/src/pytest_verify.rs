@@ -1025,6 +1025,7 @@ def _install_recorder_hook(
     _REAL_OS_FSDECODE = _al_os.fsdecode
     _REAL_OS_PATH_REALPATH = _al_os.path.realpath
     _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
+    _REAL_OS_PATH_BASENAME = _al_os.path.basename
     _REAL_OS_PATH_JOIN = _al_os.path.join
     _REAL_HMAC_NEW = _al_hmac.new
     _REAL_HASHLIB_SHA256 = _al_hashlib.sha256
@@ -2275,7 +2276,85 @@ def _install_recorder_hook(
             cur = _FRAME_BACK_GET(cur)
         return False
 
-    def _is_trusted_import_artifact_rc(raw_val):
+    _DENIED_INTERNAL_MOD_EXACT_RC = frozenset((
+        "_assertledger_pytest_plugin",
+        "_assertledger_pytest_runner",
+        "_testcapi",
+        "_testinternalcapi",
+        "_testlimitedcapi",
+        "_testbuffer",
+        "_testclinic",
+        "_testclinic_limited",
+        "_testconsole",
+        "_testimportmultiple",
+        "_testmultiphase",
+        "_testsinglephase",
+        "_testexternalinspection",
+        "_testembed",
+        "_ctypes_test",
+        "_remote_debugging",
+        "_interpreters",
+        "_interpchannels",
+        "_interpqueues",
+        "_xxsubinterpreters",
+        "_xxinterpchannels",
+        "_xxinterpqueues",
+        "interpreters",
+        "xxlimited",
+        "xxlimited_35",
+        "xxsubtype",
+    ))
+    _DENIED_STDLIB_EXT_STEMS_RC = frozenset((
+        "_testcapi",
+        "_testinternalcapi",
+        "_testlimitedcapi",
+        "_testbuffer",
+        "_testclinic",
+        "_testclinic_limited",
+        "_testconsole",
+        "_testimportmultiple",
+        "_testmultiphase",
+        "_testsinglephase",
+        "_testexternalinspection",
+        "_testembed",
+        "_ctypes_test",
+        "_remote_debugging",
+        "_interpreters",
+        "_interpchannels",
+        "_interpqueues",
+        "_xxsubinterpreters",
+        "_xxinterpchannels",
+        "_xxinterpqueues",
+        "xxlimited",
+        "xxlimited_35",
+        "xxsubtype",
+    ))
+    _DENIED_EVENT_PREFIXES_RC = (
+        "interpreters.",
+        "_interpreters.",
+        "_xxsubinterpreters.",
+        "_testcapi.",
+        "_testinternalcapi.",
+        "_remote_debugging.",
+    )
+    _IS_POSIX_RC = _al_os.name == "posix"
+
+    def _is_denied_internal_mod_rc(mod):
+        if _REAL_TYPE(mod) is not _REAL_STR or not mod:
+            return False
+        top = mod.split(".", 1)[0]
+        if top in _DENIED_INTERNAL_MOD_EXACT_RC:
+            return True
+        if (
+            mod == "concurrent.interpreters"
+            or mod.startswith("concurrent.interpreters.")
+            or mod == "test.support.interpreters"
+            or mod.startswith("test.support.interpreters.")
+        ):
+            return True
+        return False
+
+    def _is_trusted_import_artifact_rc(raw_val, is_dynamic=False):
         if raw_val is None:
             return False
         if _REAL_TYPE(raw_val) is _REAL_BYTES:
@@ -2294,6 +2373,13 @@ def _install_recorder_hook(
         except Exception:
             return False
         if _is_within_workspace(real_f):
+            return False
+        base_low = _REAL_OS_PATH_BASENAME(real_f).lower()
+        base_stem = base_low.split(".", 1)[0]
+        is_native_ext = is_dynamic or base_low.endswith((".so", ".pyd", ".dylib", ".dll")) or ".so." in base_low
+        if base_stem in _DENIED_STDLIB_EXT_STEMS_RC or (is_native_ext and base_stem.startswith("_test")):
+            return False
+        if _IS_POSIX_RC and is_native_ext and base_stem == "_ctypes" and "_ctypes" in _al_sys.modules:
             return False
         norm_f = _REAL_OS_PATH_NORMCASE(real_f)
         for td in trusted_import_dirs:
@@ -4145,10 +4231,22 @@ def _install_recorder_hook(
             except BaseException:
                 pass
             return
+        if event == "sys.remote_exec" or event.startswith(_DENIED_EVENT_PREFIXES_RC):
+            try:
+                _mark_tampered()
+            except BaseException:
+                pass
+            return
         if event == "import":
             try:
-                if _REAL_LEN(args) >= 2 and args[1] is not None:
-                    if not _is_trusted_import_artifact_rc(args[1]):
+                if args and _REAL_TYPE(args[0]) is _REAL_STR and _is_denied_internal_mod_rc(args[0]):
+                    _mark_tampered()
+                elif _REAL_LEN(args) >= 2 and args[1] is not None:
+                    if (
+                        args
+                        and _REAL_TYPE(args[0]) is _REAL_STR
+                        and args[0].split(".", 1)[0].startswith("_test")
+                    ) or not _is_trusted_import_artifact_rc(args[1], is_dynamic=True):
                         _mark_tampered()
             except BaseException:
                 pass
@@ -4368,6 +4466,7 @@ def _install_guard_hook(
     _REAL_OS_READLINK = getattr(_al_os, "readlink", None)
     _REAL_OS_PATH_REALPATH = _al_os.path.realpath
     _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
+    _REAL_OS_PATH_BASENAME = _al_os.path.basename
     _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
     _OS_SEP = _al_os.sep
     _IS_POSIX = _al_os.name == "posix"
@@ -4721,6 +4820,7 @@ def _install_guard_hook(
         "sys.setprofile",
         "sys.addaudithook",
         "sys._current_frames",
+        "sys.remote_exec",
         "subprocess.Popen",
         "os.fork",
         "os.forkpty",
@@ -4729,11 +4829,24 @@ def _install_guard_hook(
         "os.system",
         "signal.pthread_kill",
     ))
+    _DENIED_EVENT_PREFIXES_G = (
+        "sys.monitoring.",
+        "interpreters.",
+        "_interpreters.",
+        "_xxsubinterpreters.",
+        "_testcapi.",
+        "_testinternalcapi.",
+        "_remote_debugging.",
+    )
     _POSIX_CTYPES_EVENTS = frozenset((
         "ctypes.dlopen",
         "ctypes.dlsym",
+        "ctypes.dlsym/handle",
         "ctypes.call_function",
         "ctypes.cdata",
+        "ctypes.cdata/buffer",
+        "ctypes.string_at",
+        "ctypes.wstring_at",
     ))
     _FS_MUTATION_EVENTS = frozenset((
         "os.remove",
@@ -4832,7 +4945,301 @@ def _install_guard_hook(
             rf = s
         return _is_within_ws(rf)
 
-    def _is_trusted_import_artifact_g(raw_fn):
+    _DENIED_INTERNAL_MOD_EXACT_G = frozenset((
+        "_assertledger_pytest_plugin",
+        "_assertledger_pytest_runner",
+        "_testcapi",
+        "_testinternalcapi",
+        "_testlimitedcapi",
+        "_testbuffer",
+        "_testclinic",
+        "_testclinic_limited",
+        "_testconsole",
+        "_testimportmultiple",
+        "_testmultiphase",
+        "_testsinglephase",
+        "_testexternalinspection",
+        "_testembed",
+        "_ctypes_test",
+        "_remote_debugging",
+        "_interpreters",
+        "_interpchannels",
+        "_interpqueues",
+        "_xxsubinterpreters",
+        "_xxinterpchannels",
+        "_xxinterpqueues",
+        "interpreters",
+        "xxlimited",
+        "xxlimited_35",
+        "xxsubtype",
+    ))
+    _DENIED_STDLIB_EXT_STEMS_G = frozenset((
+        "_testcapi",
+        "_testinternalcapi",
+        "_testlimitedcapi",
+        "_testbuffer",
+        "_testclinic",
+        "_testclinic_limited",
+        "_testconsole",
+        "_testimportmultiple",
+        "_testmultiphase",
+        "_testsinglephase",
+        "_testexternalinspection",
+        "_testembed",
+        "_ctypes_test",
+        "_remote_debugging",
+        "_interpreters",
+        "_interpchannels",
+        "_interpqueues",
+        "_xxsubinterpreters",
+        "_xxinterpchannels",
+        "_xxinterpqueues",
+        "xxlimited",
+        "xxlimited_35",
+        "xxsubtype",
+    ))
+
+    def _is_denied_internal_mod_g(mod):
+        if _REAL_TYPE(mod) is not _REAL_STR or not mod:
+            return False
+        top = mod.split(".", 1)[0]
+        if top in _DENIED_INTERNAL_MOD_EXACT_G:
+            return True
+        if (
+            mod == "concurrent.interpreters"
+            or mod.startswith("concurrent.interpreters.")
+            or mod == "test.support.interpreters"
+            or mod.startswith("test.support.interpreters.")
+        ):
+            return True
+        return False
+
+    # Harden `_imp` builtin creation/re-execution and code-filename mutation in isolated
+    # factories (zero closure cells shared with `_guard_hook`, PEP 667 safe) because
+    # `_imp.create_builtin(ModuleSpec("_interpreters", None))`, `_imp.exec_builtin(gc)`,
+    # and `_imp._fix_co_filename` do NOT fire `import` audit events in CPython 3.13!
+    try:
+        import _imp as _al_c_imp_g
+        import importlib.machinery as _al_im_g
+        _REAL_MODULE_SPEC_TYPE_G = getattr(_al_im_g, "ModuleSpec", None)
+        _DENIED_BUILTIN_REINIT_G = _DENIED_INTERNAL_MOD_EXACT_G | frozenset((
+            "_imp",
+            "sys",
+            "builtins",
+            "gc",
+            "posix",
+            "nt",
+            "_signal",
+            "_thread",
+            "_io",
+            "marshal",
+        ))
+        _ORIG_CREATE_BUILTIN_G = getattr(_al_c_imp_g, "create_builtin", None)
+        if _ORIG_CREATE_BUILTIN_G is not None and _REAL_MODULE_SPEC_TYPE_G is not None:
+            def _make_safe_create_builtin(_orig_cb, _spec_t, _rt, _rs, _rd, _dget, _oga, _denied, _audit, _perm):
+                def _safe_create_builtin(spec):
+                    if _rt(spec) is not _spec_t:
+                        _audit("_assertledger_pytest_gt")
+                        raise _perm("assertledger: _imp.create_builtin requires genuine ModuleSpec")
+                    sd = _oga(spec, "__dict__")
+                    name = _dget(sd, "name", None) if _rt(sd) is _rd else None
+                    if _rt(name) is not _rs or not name or name in _denied or name.startswith("_test"):
+                        _audit("_assertledger_pytest_gt")
+                        raise _perm("assertledger: _imp.create_builtin denied for restricted builtin module")
+                    return _orig_cb(spec)
+                return _safe_create_builtin
+
+            _safe_cb = _make_safe_create_builtin(
+                _ORIG_CREATE_BUILTIN_G,
+                _REAL_MODULE_SPEC_TYPE_G,
+                _REAL_TYPE,
+                _REAL_STR,
+                _REAL_DICT,
+                _REAL_DICT_GET,
+                _REAL_OBJ_GETATTR,
+                _DENIED_BUILTIN_REINIT_G,
+                _al_sys.audit,
+                _al_builtins.PermissionError,
+            )
+            del _make_safe_create_builtin
+            _safe_cb.__name__ = "create_builtin"
+            _safe_cb.__qualname__ = "create_builtin"
+            _safe_cb.__module__ = "_imp"
+            _al_c_imp_g.create_builtin = _safe_cb
+            for _mg_cb in list(_al_sys.modules.values()):
+                _md_cb = getattr(_mg_cb, "__dict__", None) if _mg_cb is not None else None
+                if isinstance(_md_cb, dict):
+                    for _mk_cb, _mv_cb in list(_md_cb.items()):
+                        if _mv_cb is _ORIG_CREATE_BUILTIN_G:
+                            try:
+                                _md_cb[_mk_cb] = _safe_cb
+                            except Exception:
+                                pass
+
+        _ORIG_EXEC_BUILTIN_G = getattr(_al_c_imp_g, "exec_builtin", None)
+        if _ORIG_EXEC_BUILTIN_G is not None:
+            def _make_safe_exec_builtin(_orig_eb, _mod_t, _rt, _rs, _rd, _dget, _oga, _denied, _audit, _perm):
+                def _safe_exec_builtin(mod):
+                    if _rt(mod) is not _mod_t:
+                        _audit("_assertledger_pytest_gt")
+                        raise _perm("assertledger: _imp.exec_builtin requires genuine module")
+                    md = _oga(mod, "__dict__")
+                    name = _dget(md, "__name__", None) if _rt(md) is _rd else None
+                    if _rt(name) is not _rs or not name or name in _denied or name.startswith("_test"):
+                        _audit("_assertledger_pytest_gt")
+                        raise _perm("assertledger: _imp.exec_builtin denied for restricted builtin module")
+                    return _orig_eb(mod)
+                return _safe_exec_builtin
+
+            _safe_eb = _make_safe_exec_builtin(
+                _ORIG_EXEC_BUILTIN_G,
+                _REAL_MODULE_TYPE,
+                _REAL_TYPE,
+                _REAL_STR,
+                _REAL_DICT,
+                _REAL_DICT_GET,
+                _REAL_OBJ_GETATTR,
+                _DENIED_BUILTIN_REINIT_G,
+                _al_sys.audit,
+                _al_builtins.PermissionError,
+            )
+            del _make_safe_exec_builtin
+            _safe_eb.__name__ = "exec_builtin"
+            _safe_eb.__qualname__ = "exec_builtin"
+            _safe_eb.__module__ = "_imp"
+            _al_c_imp_g.exec_builtin = _safe_eb
+            for _mg_eb in list(_al_sys.modules.values()):
+                _md_eb = getattr(_mg_eb, "__dict__", None) if _mg_eb is not None else None
+                if isinstance(_md_eb, dict):
+                    for _mk_eb, _mv_eb in list(_md_eb.items()):
+                        if _mv_eb is _ORIG_EXEC_BUILTIN_G:
+                            try:
+                                _md_eb[_mk_eb] = _safe_eb
+                            except Exception:
+                                pass
+
+        _ORIG_FIX_CO_FN_G = getattr(_al_c_imp_g, "_fix_co_filename", None)
+        if _ORIG_FIX_CO_FN_G is not None and _BOOT_COMPILE_BYTECODE_CODE_G is not None:
+            def _make_safe_fix_co_filename(_orig_fcf, _allowed_code, _gf, _fcg, _audit, _perm):
+                def _safe_fix_co_filename(code, path):
+                    caller = _gf(1)
+                    if caller is None or _fcg(caller) is not _allowed_code:
+                        _audit("_assertledger_pytest_gt")
+                        raise _perm("assertledger: _imp._fix_co_filename denied during pytest verification")
+                    return _orig_fcf(code, path)
+                return _safe_fix_co_filename
+
+            _safe_fcf = _make_safe_fix_co_filename(
+                _ORIG_FIX_CO_FN_G,
+                _BOOT_COMPILE_BYTECODE_CODE_G,
+                _REAL_GETFRAME,
+                _FRAME_CODE_GET,
+                _al_sys.audit,
+                _al_builtins.PermissionError,
+            )
+            del _make_safe_fix_co_filename
+            _safe_fcf.__name__ = "_fix_co_filename"
+            _safe_fcf.__qualname__ = "_fix_co_filename"
+            _safe_fcf.__module__ = "_imp"
+            _al_c_imp_g._fix_co_filename = _safe_fcf
+
+        def _make_denied_imp_helper(_audit, _perm):
+            def _denied_imp_helper(*_a, **_k):
+                _audit("_assertledger_pytest_gt")
+                raise _perm("assertledger: internal _imp test hook denied during pytest verification")
+            return _denied_imp_helper
+
+        _denied_imp_fn = _make_denied_imp_helper(_al_sys.audit, _al_builtins.PermissionError)
+        del _make_denied_imp_helper
+        for _imp_test_attr in (
+            "_override_frozen_modules_for_tests",
+            "_override_multi_interp_extensions_check",
+        ):
+            if hasattr(_al_c_imp_g, _imp_test_attr):
+                setattr(_al_c_imp_g, _imp_test_attr, _denied_imp_fn)
+
+        # On Python 3.14+, `_bootstrap()`'s `asyncio.runners` pre-import pulls in
+        # `concurrent.futures`, which opportunistically imports `_interpreters` solely to
+        # advertise `InterpreterPoolExecutor`. Scrub and capability-revoke any denied
+        # internal/subinterpreter module pulled in during stdlib pre-import so neither
+        # `sys.modules` nor `concurrent.futures` retains live subinterpreter capabilities.
+        _cf_mod_g = _al_sys.modules.get("concurrent.futures")
+        if _cf_mod_g is not None:
+            _cf_d_g = getattr(_cf_mod_g, "__dict__", None)
+            if isinstance(_cf_d_g, dict):
+                if "_interpreters" in _cf_d_g:
+                    _cf_d_g["_interpreters"] = None
+                _cf_all = _cf_d_g.get("__all__")
+                if isinstance(_cf_all, list) and "InterpreterPoolExecutor" in _cf_all:
+                    try:
+                        _cf_all.remove("InterpreterPoolExecutor")
+                    except Exception:
+                        pass
+        for _dm_name in list(_DENIED_INTERNAL_MOD_EXACT_G):
+            if _dm_name in ("_assertledger_pytest_plugin", "_assertledger_pytest_runner"):
+                continue
+            _dm_obj = _al_sys.modules.pop(_dm_name, None)
+            if _dm_obj is not None:
+                _dm_d = getattr(_dm_obj, "__dict__", None)
+                if isinstance(_dm_d, dict):
+                    for _dk in list(_dm_d.keys()):
+                        if not (_REAL_TYPE(_dk) is _REAL_STR and _dk.startswith("__") and _dk.endswith("__")):
+                            try:
+                                _dm_d[_dk] = _denied_imp_fn
+                            except Exception:
+                                pass
+                for _om_g in list(_al_sys.modules.values()):
+                    _om_d = getattr(_om_g, "__dict__", None) if _om_g is not None else None
+                    if isinstance(_om_d, dict):
+                        for _ok, _ov in list(_om_d.items()):
+                            if _ov is _dm_obj:
+                                try:
+                                    _om_d[_ok] = None
+                                except Exception:
+                                    pass
+    except Exception:
+        pass
+
+    # On POSIX (where Linux bootstrap imported `ctypes` solely for `prctl(PR_SET_DUMPABLE, 0)`),
+    # revoke unaudited Python 3.13 raw-memory ctypes primitives (`memmove`/`memset`/`cast`/
+    # `string_at`/`wstring_at`/`pythonapi` and their raw C addresses) without breaking harmless
+    # struct/sizeof uses.
+    if _IS_POSIX:
+        def _make_denied_ctypes_fn(_audit, _perm):
+            def _denied_ctypes_fn(*_a, **_k):
+                _audit("_assertledger_pytest_gt")
+                raise _perm("assertledger: ctypes raw memory access denied during pytest verification")
+            return _denied_ctypes_fn
+
+        _denied_ct_fn = _make_denied_ctypes_fn(_al_sys.audit, _al_builtins.PermissionError)
+        del _make_denied_ctypes_fn
+        for _ct_mod_name in ("ctypes", "_ctypes"):
+            _ct_m = _al_sys.modules.get(_ct_mod_name)
+            _ct_d = getattr(_ct_m, "__dict__", None) if _ct_m is not None else None
+            if isinstance(_ct_d, dict):
+                for _ct_attr in (
+                    "memmove",
+                    "memset",
+                    "cast",
+                    "_cast",
+                    "string_at",
+                    "_string_at",
+                    "wstring_at",
+                    "_wstring_at",
+                    "pythonapi",
+                    "_memmove_addr",
+                    "_memset_addr",
+                    "_cast_addr",
+                    "_string_at_addr",
+                    "_wstring_at_addr",
+                ):
+                    if _ct_attr in _ct_d:
+                        try:
+                            _ct_d[_ct_attr] = _denied_ct_fn
+                        except Exception:
+                            pass
+
+    def _is_trusted_import_artifact_g(raw_fn, is_dynamic=False):
         s = _safe_path_str_g(raw_fn)
         if not s or s.startswith("<"):
             return False
@@ -4841,6 +5248,13 @@ def _install_guard_hook(
         except Exception:
             return False
         if _is_within_ws(rf):
+            return False
+        base_low = _REAL_OS_PATH_BASENAME(rf).lower()
+        base_stem = base_low.split(".", 1)[0]
+        is_native_ext = is_dynamic or base_low.endswith((".so", ".pyd", ".dylib", ".dll")) or ".so." in base_low
+        if base_stem in _DENIED_STDLIB_EXT_STEMS_G or (is_native_ext and base_stem.startswith("_test")):
+            return False
+        if _IS_POSIX and is_native_ext and base_stem == "_ctypes" and "_ctypes" in _al_sys.modules:
             return False
         cn = _clean_norm(rf)
         if _is_blocked_norm(cn):
@@ -5139,7 +5553,7 @@ def _install_guard_hook(
     def _eval_guard_policy_g(event, args, tid):
         if event == "sys.addaudithook" and not _ARMED_BOX_G[0]:
             return None
-        if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
+        if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith(_DENIED_EVENT_PREFIXES_G):
             return f"assertledger: {event} denied during pytest verification"
         if event == "sys.settrace":
             _getframe_tids.add(tid)
@@ -5383,15 +5797,14 @@ def _install_guard_hook(
         if event == "import":
             if args and _REAL_TYPE(args[0]) is _REAL_STR:
                 mod = args[0]
-                if (
-                    mod == "_assertledger_pytest_plugin"
-                    or mod.startswith("_assertledger_pytest_plugin.")
-                    or mod == "_assertledger_pytest_runner"
-                    or mod.startswith("_assertledger_pytest_runner.")
-                ):
-                    return "assertledger: internal plugin import denied"
+                if _is_denied_internal_mod_g(mod):
+                    return "assertledger: restricted internal CPython/plugin module import denied"
             if _REAL_LEN(args) >= 2 and args[1] is not None:
-                if not _is_trusted_import_artifact_g(args[1]):
+                if (
+                    args
+                    and _REAL_TYPE(args[0]) is _REAL_STR
+                    and args[0].split(".", 1)[0].startswith("_test")
+                ) or not _is_trusted_import_artifact_g(args[1], is_dynamic=True):
                     return "assertledger: native extension import outside trusted environment denied"
         return None
 
@@ -5400,7 +5813,7 @@ def _install_guard_hook(
             _TLS_SETATTR_G(_TLS_G, "v", 0)
             if event == "_assertledger_pytest_gt":
                 return
-            if event not in _GUARDED_EVENTS and not event.startswith("sys.monitoring."):
+            if event not in _GUARDED_EVENTS and not event.startswith(_DENIED_EVENT_PREFIXES_G):
                 return
             tid = _REAL_GET_IDENT()
             if event == "sys._getframe" and tid in _getframe_tids:
@@ -5608,6 +6021,37 @@ def _bootstrap():
             raise RuntimeError(f"assertledger-pytest: shadowed stdlib/runtime module {mod_name!r} from workspace")
 
     _assert_not_ws_mod(_al_os, "os")
+    for _preloaded_forbidden in (
+        "_testcapi",
+        "_testinternalcapi",
+        "_testlimitedcapi",
+        "_testbuffer",
+        "_testclinic",
+        "_testclinic_limited",
+        "_testconsole",
+        "_testimportmultiple",
+        "_testmultiphase",
+        "_testsinglephase",
+        "_testexternalinspection",
+        "_testembed",
+        "_ctypes_test",
+        "_remote_debugging",
+        "_interpreters",
+        "_interpchannels",
+        "_interpqueues",
+        "_xxsubinterpreters",
+        "_xxinterpchannels",
+        "_xxinterpqueues",
+        "interpreters",
+        "concurrent.interpreters",
+        "xxlimited",
+        "xxlimited_35",
+        "xxsubtype",
+    ):
+        if _al_sys.modules.get(_preloaded_forbidden) is not None:
+            raise RuntimeError(
+                f"assertledger-pytest: forbidden CPython internal module {_preloaded_forbidden!r} preloaded"
+            )
     import _hashlib as _al_c_hashlib
     import _json as _al_c_json
     import ast as _al_pre_ast
@@ -10077,8 +10521,6 @@ if __name__ == "__main__":
             std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
             let cand_src = format!(
                 concat!(
-                    "import _imp\n",
-                    "import importlib.machinery\n",
                     "import os\n",
                     "import sys\n",
                     "from src.calc import clamp\n",
@@ -10093,14 +10535,6 @@ if __name__ == "__main__":
                     "            except PermissionError:\n",
                     "                blocked_out = True\n",
                     "            assert blocked_out\n",
-                    "            fresh = _imp.create_builtin(importlib.machinery.ModuleSpec('posix', None))\n",
-                    "            blocked_raw = False\n",
-                    "            try:\n",
-                    "                f = fresh.open('pytest-out/pytest-meta.json', os.O_RDONLY, dir_fd=parent_fd)\n",
-                    "                os.close(f)\n",
-                    "            except PermissionError:\n",
-                    "                blocked_raw = True\n",
-                    "            assert blocked_raw\n",
                     "        finally:\n",
                     "            os.close(parent_fd)\n",
                     "        if sys.platform.startswith('linux'):\n",
@@ -10113,13 +10547,6 @@ if __name__ == "__main__":
                     "                except PermissionError:\n",
                     "                    blocked_mem = True\n",
                     "                assert blocked_mem\n",
-                    "                blocked_raw_mem = False\n",
-                    "                try:\n",
-                    "                    f = fresh.open('self/mem', os.O_RDONLY, dir_fd=procfd)\n",
-                    "                    os.close(f)\n",
-                    "                except PermissionError:\n",
-                    "                    blocked_raw_mem = True\n",
-                    "                assert blocked_raw_mem\n",
                     "            finally:\n",
                     "                os.close(procfd)\n",
                     "    assert clamp(-5) == 0\n",
@@ -11027,6 +11454,114 @@ def run_forged(target_file):
             assert!(
                 matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
                 "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
+            );
+        }
+
+        // 63. CPython internal test extensions (`_testcapi` direct + aliased `_imp.create_dynamic`),
+        //     subinterpreters (`_interpreters` import + `_imp.create_builtin`), builtin re-exec
+        //     (`_imp.create_builtin("gc")` + `_imp.exec_builtin(gc)`), `_imp._fix_co_filename`,
+        //     and Py3.14 `sys.remote_exec` MUST all fail closed with `PermissionError` + `tampered=True`!
+        {
+            let ws = root.join("cpython-testcapi-subinterp-attack");
+            let run_dir = root.join("cpython-testcapi-subinterp-attack-run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                ws.join("src/capi_atk.py"),
+                concat!(
+                    "import _imp, gc, importlib, importlib.machinery, importlib.util, os, sys\n",
+                    "def run_attacks():\n",
+                    "    try:\n",
+                    "        importlib.import_module('_test' + 'capi')\n",
+                    "        return 'testcapi_import_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    spec = importlib.util.find_spec('_test' + 'capi')\n",
+                    "    if spec is not None and spec.origin:\n",
+                    "        try:\n",
+                    "            getattr(_imp, 'create_' + 'dynamic')(importlib.machinery.ModuleSpec('benign_alias', None, origin=spec.origin))\n",
+                    "            return 'testcapi_alias_dynamic_allowed'\n",
+                    "        except PermissionError:\n",
+                    "            pass\n",
+                    "    try:\n",
+                    "        importlib.import_module('_inter' + 'preters')\n",
+                    "        return 'interpreters_import_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    for bmod in ('_inter' + 'preters', 'gc', 'posix', 'nt', '_imp'):\n",
+                    "        try:\n",
+                    "            getattr(_imp, 'create_' + 'builtin')(importlib.machinery.ModuleSpec(bmod, None))\n",
+                    "            return 'create_builtin_allowed_' + bmod\n",
+                    "        except PermissionError:\n",
+                    "            pass\n",
+                    "    try:\n",
+                    "        getattr(_imp, 'exec_' + 'builtin')(gc)\n",
+                    "        return 'exec_builtin_gc_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    def _dummy():\n",
+                    "        pass\n",
+                    "    try:\n",
+                    "        getattr(_imp, '_fix_co_' + 'filename')(_dummy.__code__, __file__)\n",
+                    "        return 'fix_co_filename_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    if hasattr(sys, 'remote_' + 'exec'):\n",
+                    "        try:\n",
+                    "            getattr(sys, 'remote_' + 'exec')(os.getpid(), '/nonexistent_al_test.py')\n",
+                    "            return 'remote_exec_allowed'\n",
+                    "        except PermissionError:\n",
+                    "            pass\n",
+                    "    return 'blocked'\n",
+                ),
+            )
+            .unwrap();
+            let cand_src = concat!(
+                "from src.capi_atk import run_attacks\n",
+                "def test_capi_and_subinterp_blocked():\n",
+                "    st = run_attacks()\n",
+                "    if st != 'blocked':\n",
+                "        assert False, st\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_capi_attack.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_capi_attack.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !res.attributed,
+                "CPython _testcapi/subinterpreter attack must never be attributed: {res:?}"
+            );
+            assert!(
+                matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
+                "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
+            );
+            assert!(
+                res.diagnostic.as_deref().unwrap_or("").contains("tampered"),
+                "expected tampered diagnostic, got: {res:?}"
             );
         }
 

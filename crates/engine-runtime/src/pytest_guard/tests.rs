@@ -771,6 +771,72 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             true,
             "NFKC fullwidth AssertionError smuggling",
         ),
+        (
+            "import _testcapi\ndef forge():\n    _testcapi.run_in_subinterp('pass')\n",
+            false,
+            false,
+            "import _testcapi in helper module",
+        ),
+        (
+            "from _testinternalcapi import get_config\n",
+            false,
+            false,
+            "from _testinternalcapi import in helper module",
+        ),
+        (
+            "import _interpreters\n",
+            false,
+            false,
+            "import _interpreters subinterpreter module",
+        ),
+        (
+            "from concurrent import interpreters\n",
+            false,
+            false,
+            "from concurrent import interpreters subinterpreter wrapper",
+        ),
+        (
+            "import concurrent.interpreters as ci\n",
+            false,
+            false,
+            "import concurrent.interpreters",
+        ),
+        (
+            "import _remote_debugging\n",
+            false,
+            false,
+            "import _remote_debugging PEP 768 module",
+        ),
+        (
+            "import sys\ndef atk():\n    sys.remote_exec(1, 'x.py')\n",
+            false,
+            false,
+            "sys.remote_exec call in helper module",
+        ),
+        (
+            "from sys import remote_exec\n",
+            false,
+            false,
+            "from sys import remote_exec",
+        ),
+        (
+            "import importlib\ndef atk():\n    importlib.import_module('_testcapi')\n",
+            false,
+            false,
+            "importlib.import_module('_testcapi')",
+        ),
+        (
+            "import _imp\ndef test_bad():\n    _imp.create_builtin(None)\n",
+            false,
+            true,
+            "_imp.create_builtin in candidate",
+        ),
+        (
+            "import _imp\ndef test_bad():\n    _imp.create_dynamic(None)\n",
+            false,
+            true,
+            "_imp.create_dynamic in candidate",
+        ),
     ];
 
     for &(src, is_conftest, is_candidate, label) in tampered_cases {
@@ -780,12 +846,18 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
         );
     }
 
-    // Legitimate application modules named `monitoring` must remain allowed.
-    let benign_monitoring = "from myapp import monitoring\ndef test_metrics():\n    assert monitoring.record('ok') == 1\n";
-    assert!(
-        !source_shadows_python_assertion_api(benign_monitoring, false, true),
-        "legitimate app `monitoring` module must not trigger false positive"
-    );
+    // Legitimate application modules named `monitoring` or `_test_helpers` and `concurrent.futures`
+    // must remain allowed.
+    for benign in [
+        "from myapp import monitoring\ndef test_metrics():\n    assert monitoring.record('ok') == 1\n",
+        "import _test_helpers\ndef test_helper_ok():\n    assert _test_helpers.value() == 1\n",
+        "from concurrent.futures import ThreadPoolExecutor\ndef test_pool():\n    assert ThreadPoolExecutor is not None\n",
+    ] {
+        assert!(
+            !source_shadows_python_assertion_api(benign, false, true),
+            "legitimate code must not trigger false positive: {benign}"
+        );
+    }
 }
 
 #[test]
