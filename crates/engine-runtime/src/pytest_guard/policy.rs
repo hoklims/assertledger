@@ -162,6 +162,8 @@ fn is_protected_dotted_patch_target(target: &str) -> bool {
         || trimmed == "os._exit"
         || trimmed == "sys.modules"
         || trimmed.starts_with("sys.modules.")
+        || trimmed == "sys.monitoring"
+        || trimmed.starts_with("sys.monitoring.")
         || trimmed.ends_with(".AssertionError")
 }
 
@@ -362,6 +364,9 @@ fn check_from_import_item(
     }
     if mod_path == "sys" && orig == "modules" {
         aliases.sys_modules_names.insert(bound.to_string());
+    }
+    if mod_path == "sys" && orig == "monitoring" {
+        return true;
     }
     if mod_path == "os" && orig == "_exit" {
         aliases.os_exit_names.insert(bound.to_string());
@@ -694,7 +699,7 @@ fn arg_references_protected_root(arg: &[PyToken], aliases: &FileAliases) -> bool
             && arg.get(1).is_some_and(|t| t.text == ".")
             && arg
                 .get(2)
-                .is_some_and(|t| matches!(t.text.as_str(), "modules" | "exit"))
+                .is_some_and(|t| matches!(t.text.as_str(), "modules" | "monitoring" | "exit"))
         {
             return true;
         }
@@ -845,6 +850,16 @@ fn inspect_getattr_call(tokens: &[PyToken], fn_idx: usize, aliases: &FileAliases
         && (FORBIDDEN_INTROSPECTION_ATTRS.contains(&val)
             || val == "pluginmanager"
             || val == "_name2plugin"
+            || matches!(
+                val,
+                "monitoring"
+                    | "set_events"
+                    | "set_local_events"
+                    | "use_tool_id"
+                    | "free_tool_id"
+                    | "clear_tool_id"
+                    | "restart_events"
+            )
             || is_protected_global_binding(val))
     {
         return true;
@@ -876,7 +891,7 @@ fn inspect_setattr_or_vars_call(tokens: &[PyToken], fn_idx: usize, aliases: &Fil
             [a] if a.kind == PyTokenKind::StringLit => {
                 matches!(
                     a.string_value.as_deref(),
-                    Some("_exit" | "exit" | "modules")
+                    Some("_exit" | "exit" | "modules" | "monitoring")
                 )
             }
             _ => true,
@@ -913,7 +928,7 @@ fn inspect_monkeypatch_call(tokens: &[PyToken], method_idx: usize, aliases: &Fil
             [a] if a.kind == PyTokenKind::StringLit => {
                 matches!(
                     a.string_value.as_deref(),
-                    Some("_exit" | "exit" | "modules")
+                    Some("_exit" | "exit" | "modules" | "monitoring")
                 )
             }
             _ => true,
@@ -1059,6 +1074,33 @@ fn check_exit_and_dynamic_calls(
     false
 }
 
+fn check_sys_monitoring_access(tokens: &[PyToken], aliases: &FileAliases) -> bool {
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind != PyTokenKind::Ident {
+            continue;
+        }
+        if aliases.sys_names.contains(&tok.text)
+            && tokens.get(i + 1).is_some_and(|t| t.text == ".")
+            && tokens
+                .get(i + 2)
+                .is_some_and(|t| t.kind == PyTokenKind::Ident && t.text == "monitoring")
+        {
+            return true;
+        }
+        if matches!(
+            tok.text.as_str(),
+            "set_local_events"
+                | "use_tool_id"
+                | "free_tool_id"
+                | "clear_tool_id"
+                | "restart_events"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn check_token_slice(
     tokens: &[PyToken],
     is_conftest: bool,
@@ -1068,6 +1110,7 @@ fn check_token_slice(
     check_definition_shadowing(tokens)
         || check_assignment_and_del_targets(tokens, aliases)
         || check_sys_modules_access(tokens, aliases)
+        || check_sys_monitoring_access(tokens, aliases)
         || check_setattr_delattr_and_monkeypatch(tokens, aliases)
         || check_exit_and_dynamic_calls(tokens, is_conftest, is_candidate, aliases)
 }

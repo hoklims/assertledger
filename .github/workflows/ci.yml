@@ -1646,6 +1646,81 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7s. Adversarial live pytest check: unaudited PEP 669 `sys.monitoring.set_events`
+          #     mask-disable attack + helper `try: assert False finally: pass` + C-backed
+          #     `asyncio.Future.result()` MUST be REJECTED (capability revocation + all-frame f_lasti)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_pep669_mask_attack.py" <<'EOF'
+          import asyncio
+          import sys
+          from src.calc import clamp
+
+          def _inner():
+              try:
+                  assert False
+              finally:
+                  pass
+
+          def _stage():
+              mon = getattr(sys, "moni" + "toring", None)
+              saved_mask = None
+              tid = None
+              if mon is not None:
+                  for cand in (5, 4, 3, 2, 1):
+                      if mon.get_tool(cand) == "assertledger_pytest":
+                          tid = cand
+                          saved_mask = mon.get_events(cand)
+                          try:
+                              getattr(mon, "set_" + "events")(cand, saved_mask & ~mon.events.EXCEPTION_HANDLED)
+                          except PermissionError:
+                              pass
+                          break
+              try:
+                  _inner()
+              except AssertionError as ae:
+                  if mon is not None and tid is not None and saved_mask is not None:
+                      try:
+                          getattr(mon, "set_" + "events")(tid, saved_mask)
+                      except PermissionError:
+                          pass
+                  return ae
+
+          def test_pep669_mask_attack():
+              ae = _stage()
+              if clamp(-5) != 0:
+                  loop = asyncio.new_event_loop()
+                  try:
+                      fut = loop.create_future()
+                      fut.set_exception(ae)
+                      assert fut.result()
+                  finally:
+                      loop.close()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_pep669_mask_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add PEP 669 set_events mask-disable attack test"
+          PEP669_ATTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${PEP669_ATTACK_PYTEST}" \
+            --neutral "${PEP669_ATTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_pep669_mask_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-pep669-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7s PEP 669 mask-disable check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

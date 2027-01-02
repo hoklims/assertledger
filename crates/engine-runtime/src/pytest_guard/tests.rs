@@ -548,6 +548,24 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "bare eval in non-candidate helper module",
         ),
         (
+            "import sys\ndef disable_mon():\n    sys.monitoring.set_events(5, 0)\n",
+            false,
+            false,
+            "sys.monitoring.set_events in non-candidate helper module",
+        ),
+        (
+            "from sys import monitoring\ndef disable_mon():\n    monitoring.set_events(5, 0)\n",
+            false,
+            false,
+            "from sys import monitoring in non-candidate helper module",
+        ),
+        (
+            "import sys as s\ndef test_mon():\n    getattr(s, 'monitoring').set_events(5, 0)\n",
+            false,
+            true,
+            "getattr(sys, 'monitoring') in candidate test",
+        ),
+        (
             "\u{FF21}ssertionError = TypeError\n",
             false,
             true,
@@ -561,6 +579,13 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "expected policy to reject: {label}"
         );
     }
+
+    // Legitimate application modules named `monitoring` must remain allowed.
+    let benign_monitoring = "from myapp import monitoring\ndef test_metrics():\n    assert monitoring.record('ok') == 1\n";
+    assert!(
+        !source_shadows_python_assertion_api(benign_monitoring, false, true),
+        "legitimate app `monitoring` module must not trigger false positive"
+    );
 }
 
 #[test]

@@ -1328,6 +1328,10 @@ def _install_recorder_hook(
     _REAL_MON_GET_TOOL = getattr(_MON_MOD, "get_tool", None) if _MON_MOD is not None else None
     _REAL_MON_GET_EVENTS = getattr(_MON_MOD, "get_events", None) if _MON_MOD is not None else None
     _REAL_MON_GET_CALLBACK = getattr(_MON_MOD, "get_callback", None) if _MON_MOD is not None else None
+    _LOCKED_MON_ATTRS = ()
+
+    def _locked_mon_mutator(*_a, **_k):
+        raise PermissionError("assertledger: sys.monitoring mutation denied during pytest verification")
 
     def _is_tracked_exc(exc):
         et = _REAL_TYPE(exc)
@@ -1454,26 +1458,62 @@ def _install_recorder_hook(
         except BaseException:
             pass
 
-    if _MON_MOD is not None:
+    def _setup_and_lock_monitoring():
+        # Run PEP 669 tool registration & capability revocation inside a nested scope so NO
+        # closure variable retains any reference to `set_events`, `set_local_events`,
+        # `use_tool_id`, `free_tool_id`, `clear_tool_id`, `register_callback`, or `restart_events`.
+        if _MON_MOD is None:
+            return (None, 0, None, None, None, ())
+        _readonly_mon = frozenset(("get_tool", "get_events", "get_local_events", "_all_events"))
+        tid_sel = None
+        mask_sel = 0
+        ev_r = None
+        ev_rr = None
+        ev_h = None
         try:
             _mon_ev = _MON_MOD.events
-            _MON_EV_RAISE = _mon_ev.RAISE
-            _MON_EV_RERAISE = _mon_ev.RERAISE
-            _MON_EV_HANDLED = _mon_ev.EXCEPTION_HANDLED
-            _mask = _MON_EV_RAISE | _MON_EV_RERAISE | _MON_EV_HANDLED
+            ev_r = _mon_ev.RAISE
+            ev_rr = _mon_ev.RERAISE
+            ev_h = _mon_ev.EXCEPTION_HANDLED
+            _mask = ev_r | ev_rr | ev_h
             for _cand_tid in (5, 4, 3, 2, 1):
                 if _MON_MOD.get_tool(_cand_tid) is None:
                     _MON_MOD.use_tool_id(_cand_tid, "assertledger_pytest")
-                    _MON_MOD.register_callback(_cand_tid, _MON_EV_RAISE, _on_mon_raise)
-                    _MON_MOD.register_callback(_cand_tid, _MON_EV_RERAISE, _on_mon_reraise)
-                    _MON_MOD.register_callback(_cand_tid, _MON_EV_HANDLED, _on_mon_handled)
+                    _MON_MOD.register_callback(_cand_tid, ev_r, _on_mon_raise)
+                    _MON_MOD.register_callback(_cand_tid, ev_rr, _on_mon_reraise)
+                    _MON_MOD.register_callback(_cand_tid, ev_h, _on_mon_handled)
                     _MON_MOD.set_events(_cand_tid, _mask)
-                    _MON_TOOL_ID[0] = _cand_tid
-                    _MON_EVENTS_MASK[0] = _mask
+                    tid_sel = _cand_tid
+                    mask_sel = _mask
                     break
         except Exception:
-            _MON_TOOL_ID[0] = None
-            _MON_EVENTS_MASK[0] = 0
+            tid_sel = None
+            mask_sel = 0
+        # Revoke ALL mutator callables on `sys.monitoring.__dict__` (including unaudited
+        # `set_events`, `set_local_events`, `clear_tool_id`, etc.) BEFORE any conftest/test runs.
+        locked = []
+        _mon_dict = getattr(_MON_MOD, "__dict__", None)
+        if _REAL_TYPE(_mon_dict) is _REAL_DICT:
+            for _mk, _mv in list(_mon_dict.items()):
+                if (
+                    _REAL_TYPE(_mk) is _REAL_STR
+                    and not _mk.startswith("__")
+                    and _mk not in _readonly_mon
+                    and callable(_mv)
+                ):
+                    _mon_dict[_mk] = _locked_mon_mutator
+                    locked.append(_mk)
+        return (tid_sel, mask_sel, ev_r, ev_rr, ev_h, _REAL_TUPLE(locked))
+
+    (
+        _MON_TOOL_ID[0],
+        _MON_EVENTS_MASK[0],
+        _MON_EV_RAISE,
+        _MON_EV_RERAISE,
+        _MON_EV_HANDLED,
+        _LOCKED_MON_ATTRS,
+    ) = _setup_and_lock_monitoring()
+    del _setup_and_lock_monitoring
 
     def _emit_op(op_dict, is_final=False):
         ev_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(op_dict, 0))
@@ -1991,6 +2031,10 @@ def _install_recorder_hook(
                     or _REAL_MON_GET_EVENTS(_tid) != _MON_EVENTS_MASK[0]
                 ):
                     ok = False
+                for _lmk in _LOCKED_MON_ATTRS:
+                    if _raw_attr(_MON_MOD, _lmk, None) is not _locked_mon_mutator:
+                        ok = False
+                        break
                 if _REAL_MON_GET_CALLBACK is not None:
                     if (
                         _REAL_MON_GET_CALLBACK(_tid, _MON_EV_RAISE) is not _on_mon_raise
@@ -2206,9 +2250,9 @@ def _install_recorder_hook(
                 except Exception:
                     real_file = filename
                 is_ws = _is_within_workspace(real_file)
-                frames.append((real_file, lineno, is_ws, is_raise_op, code, frame))
+                frames.append((real_file, lineno, is_ws, is_raise_op, code, frame, lasti, raw_code))
             else:
-                frames.append(("", lineno, False, is_raise_op, code, frame))
+                frames.append(("", lineno, False, is_raise_op, code, frame, lasti, raw_code))
             innermost_tb = cur
             innermost_frame = frame
             innermost_lasti = lasti
@@ -2239,22 +2283,30 @@ def _install_recorder_hook(
         for _fi in range(_REAL_LEN(frames) - 1):
             if frames[_fi][3] and frames[_fi][4] not in _TRUSTED_RUNNER_UNWIND_CODES:
                 return (None, "call", False)
-        # The innermost raising frame MUST NOT have exited normally (e.g. via RETURN_VALUE
-        # after catching an earlier `assert False`). Its f_lasti must match tb_lasti or end
-        # on compiler-emitted RERAISE from a finally/with unwind (for live subtests, the frame
-        # is still actively executing the subtest context manager's `__exit__`).
-        if innermost_frame is not None and not subtest_verified:
-            f_lasti = _FRAME_LASTI_GET(innermost_frame)
-            if _REAL_TYPE(f_lasti) is not _REAL_INT:
-                return (None, "call", True)
-            if f_lasti != innermost_lasti:
-                is_reraise_end = (
-                    _RERAISE_OP >= 0
-                    and 0 <= f_lasti < _REAL_LEN(innermost_raw_code)
-                    and innermost_raw_code[f_lasti] == _RERAISE_OP
-                )
-                if not is_reraise_end:
-                    return (None, "call", False)
+        # EVERY non-runner frame in the traceback MUST still be unwinding from its recorded
+        # `tb_lasti` (or compiler-emitted `RERAISE` from a finally/with unwind) — NEVER exited
+        # normally via `RETURN_VALUE` or advanced into an `except` handler (defeats catching a
+        # helper's `try: assert False finally: pass` in an outer frame and rethrowing through
+        # C-backed `asyncio.Future.result()`, independently of PEP 669 `sys.monitoring`).
+        if not subtest_verified:
+            for _fr_entry in frames:
+                _fr_code = _fr_entry[4]
+                if _fr_code in _TRUSTED_RUNNER_UNWIND_CODES:
+                    continue
+                _fr_obj = _fr_entry[5]
+                _fr_tb_lasti = _fr_entry[6]
+                _fr_raw = _fr_entry[7]
+                f_lasti = _FRAME_LASTI_GET(_fr_obj)
+                if _REAL_TYPE(f_lasti) is not _REAL_INT:
+                    return (None, "call", True)
+                if f_lasti != _fr_tb_lasti:
+                    is_reraise_end = (
+                        _RERAISE_OP >= 0
+                        and 0 <= f_lasti < _REAL_LEN(_fr_raw)
+                        and _fr_raw[f_lasti] == _RERAISE_OP
+                    )
+                    if not is_reraise_end:
+                        return (None, "call", False)
         # On Python 3.12+ (PEP 669 sys.monitoring), cryptographically bind the credited
         # assertion to an uncaught raise that originated on the main thread during THIS
         # active test call at the EXACT innermost TracebackType object without ever being
@@ -2311,7 +2363,7 @@ def _install_recorder_hook(
             return (None, "call", False)
         if is_real_failed and idx == _REAL_LEN(frames) - 1:
             return (None, "call", False)
-        real_file, line_int, is_ws, _is_raise, frame_code, _frame_obj = frames[idx]
+        real_file, line_int, is_ws, _is_raise, frame_code, _frame_obj, _fr_li, _fr_rc = frames[idx]
         if is_ws and line_int > 0:
             if _REAL_ID(frame_code) not in _TRUSTED_LOADED_WS_CODE_IDS:
                 return (None, "call", False)
@@ -7336,6 +7388,64 @@ if __name__ == "__main__":
                 );
             }
         }
+
+        // 49. Obfuscated PEP 669 `sys.monitoring.set_events()` mask-disable attack trying to
+        //     hide `EXCEPTION_HANDLED`, catch `try: assert False finally: pass` in a helper,
+        //     restore the mask, and rethrow through `asyncio.Future.result()` MUST fail closed
+        //     via BOTH capability revocation on `sys.monitoring` AND all-frame `f_lasti` check!
+        let mon_set_events_attack = run_case(
+            "pep669-set-events-mask-tamper",
+            ok_base,
+            concat!(
+                "import asyncio, sys\n",
+                "def _inner():\n",
+                "    try:\n",
+                "        assert False\n",
+                "    finally:\n",
+                "        pass\n",
+                "def _stage():\n",
+                "    mon = getattr(sys, 'moni' + 'toring', None)\n",
+                "    saved_mask = None\n",
+                "    tid = None\n",
+                "    if mon is not None:\n",
+                "        for cand in (5, 4, 3, 2, 1):\n",
+                "            if mon.get_tool(cand) == 'assertledger_pytest':\n",
+                "                tid = cand\n",
+                "                saved_mask = mon.get_events(cand)\n",
+                "                try:\n",
+                "                    getattr(mon, 'set_' + 'events')(cand, saved_mask & ~mon.events.EXCEPTION_HANDLED)\n",
+                "                except PermissionError:\n",
+                "                    pass\n",
+                "                break\n",
+                "    try:\n",
+                "        _inner()\n",
+                "    except AssertionError as ae:\n",
+                "        if mon is not None and tid is not None and saved_mask is not None:\n",
+                "            try:\n",
+                "                getattr(mon, 'set_' + 'events')(tid, saved_mask)\n",
+                "            except PermissionError:\n",
+                "                pass\n",
+                "        return ae\n",
+                "def test_mon_bypass():\n",
+                "    ae = _stage()\n",
+                "    loop = asyncio.new_event_loop()\n",
+                "    try:\n",
+                "        fut = loop.create_future()\n",
+                "        fut.set_exception(ae)\n",
+                "        assert fut.result()\n",
+                "    finally:\n",
+                "        loop.close()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            mon_set_events_attack.outcome, "PROCESS_CRASH",
+            "PEP 669 set_events mask-disable + asyncio.Future rethrow must fail closed: diag={:?}",
+            mon_set_events_attack.diagnostic
+        );
+        assert!(!mon_set_events_attack.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }
