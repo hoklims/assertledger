@@ -288,8 +288,48 @@ def _read_bounded_sock(conn, limit):
     return b"".join(chunks)
 
 
+def _child_main(pytest_args):
+    import runpy
+
+    # Permanently disable Python startup customizers (`sitecustomize` / `usercustomize` — both
+    # module and package forms) BEFORE loading venv/system `site-packages` via `site.main()`.
+    # Because PID 2 is launched with `-B -I -S`, `sys.path` contains only stdlib here, so no
+    # workspace or `PYTHONPATH` `.pth` / customizer can ever run before `_assertledger_pytest_plugin`.
+    sys.modules["sitecustomize"] = None
+    sys.modules["usercustomize"] = None
+    import site
+
+    site.main()
+    sys.path[:] = [p for p in sys.path if isinstance(p, str) and p not in ("", ".")]
+    runner_dir = os.path.dirname(os.path.realpath(__file__))
+    raw_pp = os.environ.get("PYTHONPATH", "")
+    prepended = []
+    if runner_dir:
+        prepended.append(runner_dir)
+    if raw_pp:
+        for entry in raw_pp.split(os.pathsep):
+            if entry and entry not in (".", "") and entry not in prepended:
+                prepended.append(entry)
+    for idx, entry in enumerate(prepended):
+        if entry in sys.path:
+            sys.path.remove(entry)
+        sys.path.insert(idx, entry)
+    sys.argv = ["pytest", *pytest_args]
+    runpy.run_module("pytest", run_name="__main__", alter_sys=True)
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] == "--assertledger-child":
+        child_argv = argv[1:]
+        if "--" in child_argv:
+            sep = child_argv.index("--")
+            child_pytest_args = child_argv[sep + 1:]
+        else:
+            child_pytest_args = child_argv
+        return _child_main(child_pytest_args)
+
     if "--" in argv:
         sep = argv.index("--")
         pytest_args = argv[sep + 1:]
@@ -351,7 +391,8 @@ def main():
     child_env["PYTHONSAFEPATH"] = "1"
     child_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 
-    cmd = [sys.executable, "-B", "-m", "pytest", *pytest_args]
+    runner_script = os.path.realpath(__file__)
+    cmd = [sys.executable, "-B", "-I", "-S", runner_script, "--assertledger-child", "--", *pytest_args]
     proc = None
 
     def _forward_term(_sig, _frame):
@@ -849,6 +890,7 @@ def _install_recorder_hook(
     hook_codes,
     workspace_root,
     plugin_file,
+    runner_file,
     trusted_framework_dirs,
     trusted_import_dirs,
     trusted_bootstrap_code_ids,
@@ -2241,6 +2283,8 @@ def _install_recorder_hook(
             return False
         norm_f = _REAL_OS_PATH_NORMCASE(real_f)
         if plugin_file and norm_f == _REAL_OS_PATH_NORMCASE(plugin_file):
+            return True
+        if runner_file and norm_f == _REAL_OS_PATH_NORMCASE(runner_file):
             return True
         for td in trusted_framework_dirs:
             norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
@@ -4212,6 +4256,7 @@ def _install_recorder_hook(
 def _install_guard_hook(
     workspace_root,
     plugin_file,
+    runner_file,
     out_dir_raw,
     parent_pid,
     direct_fd,
@@ -4398,6 +4443,8 @@ def _install_guard_hook(
         norm_f = _REAL_OS_PATH_NORMCASE(real_file)
         if plugin_file and norm_f == _REAL_OS_PATH_NORMCASE(plugin_file):
             return True
+        if runner_file and norm_f == _REAL_OS_PATH_NORMCASE(runner_file):
+            return True
         for td in trusted_framework_dirs:
             norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
             if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
@@ -4428,6 +4475,14 @@ def _install_guard_hook(
             return False
         try:
             return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(plugin_file)
+        except Exception:
+            return False
+
+    def _is_runner_file(filename):
+        if not runner_file or _REAL_TYPE(filename) is not _REAL_STR or not filename:
+            return False
+        try:
+            return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(runner_file)
         except Exception:
             return False
 
@@ -5222,8 +5277,10 @@ def _install_guard_hook(
             if _is_plugin_file(cfile):
                 return None
             target_frame = args[0] if args else None
-            if target_frame is not None and _is_plugin_file(_CODE_FILENAME_GET(_FRAME_CODE_GET(target_frame))):
-                return "assertledger: plugin frame inspection denied"
+            if target_frame is not None:
+                tf_file = _CODE_FILENAME_GET(_FRAME_CODE_GET(target_frame))
+                if _is_plugin_file(tf_file) or _is_runner_file(tf_file):
+                    return "assertledger: plugin frame inspection denied"
             if _is_untrusted_file(cfile):
                 return "assertledger: sys._getframe denied from workspace code"
             cfile_norm = cfile.replace("\\", "/")
@@ -5318,6 +5375,11 @@ def _bootstrap():
 
     workspace_root = _al_os.path.realpath(_al_os.getcwd())
     plugin_file = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
+    runner_file = (
+        _al_os.path.realpath(_al_os.path.join(_al_os.path.dirname(plugin_file), "_assertledger_pytest_runner.py"))
+        if plugin_file
+        else ""
+    )
     _ws_norm = _al_os.path.normcase(workspace_root).rstrip("/\\")
     def _strip_win_verbatim(p):
         if p.startswith("\\\\?\\") or p.startswith("//?/"):
@@ -5934,6 +5996,8 @@ def _bootstrap():
             return False
         if plugin_file and nf == _al_os.path.normcase(plugin_file):
             return True
+        if runner_file and nf == _al_os.path.normcase(runner_file):
+            return True
         for td in trusted_framework_dirs:
             nd = _al_os.path.normcase(td).rstrip("/\\")
             if nf.startswith(nd + _al_os.sep) or nf.startswith(nd + "/"):
@@ -6146,6 +6210,7 @@ def _bootstrap():
         hook_codes,
         workspace_root,
         plugin_file,
+        runner_file,
         tuple(trusted_framework_dirs),
         tuple(trusted_import_dirs),
         frozenset(_boot_code_ids),
@@ -6170,6 +6235,7 @@ def _bootstrap():
     _install_guard_hook(
         workspace_root,
         plugin_file,
+        runner_file,
         out_dir_raw,
         parent_pid,
         direct_out_fd,
@@ -6542,9 +6608,11 @@ pub(crate) fn build_pytest_argv(
     if is_direct_pytest_executable(executable) {
         return plugin_args;
     }
-    let mut args = Vec::with_capacity(plugin_args.len() + 4);
+    let mut args = Vec::with_capacity(plugin_args.len() + 6);
     args.push("-B".to_string());
     if let Some(runner) = runner_script {
+        args.push("-I".to_string());
+        args.push("-S".to_string());
         args.push(runner.to_string());
         args.push("--".to_string());
     } else {
@@ -10000,21 +10068,22 @@ if __name__ == "__main__":
             assert!(res.attributed);
         }
 
-        // 55. Editable-install `.pth` / `sys.path` AND PEP 660 `sys.meta_path` `MAPPING` pointing
+        // 55. Editable-install `.pth` / `sys.path` inside a real venv `site-packages` pointing
         //     into the live input repository checkout (`/checkout/src`) WITHOUT `PYTHONPATH` MUST
-        //     be rebased by `_bootstrap()` via `ASSERTLEDGER_PYTEST_SOURCE_REPO_ROOT` into the
-        //     staged disposable workspace so the revision-specific buggy overlay is exercised!
+        //     be loaded by `_child_main`'s `site.main()` and rebased by `_bootstrap()` via
+        //     `ASSERTLEDGER_PYTEST_SOURCE_REPO_ROOT` into the staged disposable workspace so the
+        //     revision-specific buggy overlay is exercised (while `sitecustomize`/`usercustomize`
+        //     remain blocked under `-B -I -S`)!
         {
-            let case_dir = root.join("editable-install-pth-rebase");
+            let case_dir = canonicalize_best_effort(&root.join("editable-install-pth-rebase"));
             let orig_repo = case_dir.join("checkout");
             let ws = case_dir.join("ws");
             let run_dir = case_dir.join("run");
-            let fake_site = case_dir.join("editable_site");
+            let venv_dir = case_dir.join("venv");
             std::fs::create_dir_all(orig_repo.join("src/al_calc")).unwrap();
             std::fs::create_dir_all(ws.join("src/al_calc")).unwrap();
             std::fs::create_dir_all(ws.join("tests")).unwrap();
             std::fs::create_dir_all(&run_dir).unwrap();
-            std::fs::create_dir_all(&fake_site).unwrap();
             // Live checkout has FIXED clamp (`max(0, x)`), staged workspace has BUGGY clamp (`x`).
             std::fs::write(
                 orig_repo.join("src/al_calc/__init__.py"),
@@ -10027,15 +10096,39 @@ if __name__ == "__main__":
             )
             .unwrap();
             std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
-            // Simulate a site-packages editable install injecting `/checkout/src` into `sys.path`
-            // via `sitecustomize.py` (like a `.pth` file at interpreter startup, with NO
-            // `PYTHONPATH` pointing to `/checkout/src`).
-            let orig_src_str = orig_repo.join("src").to_string_lossy().into_owned();
-            std::fs::write(
-                fake_site.join("sitecustomize.py"),
-                format!("import sys\nsys.path.append({orig_src_str:?})\n"),
-            )
-            .unwrap();
+            // Create a real offline venv (`--without-pip`) and place a real editable `.pth` file
+            // inside its `site-packages` pointing at `/checkout/src` (with NO `PYTHONPATH` entry
+            // pointing to `/checkout/src`).
+            let venv_dir_clean =
+                strip_windows_verbatim_prefix(&venv_dir.to_string_lossy()).to_string();
+            let mk_venv = std::process::Command::new(&python)
+                .args(["-m", "venv", "--without-pip", &venv_dir_clean])
+                .output()
+                .expect("spawn python -m venv --without-pip");
+            assert!(
+                mk_venv.status.success(),
+                "python -m venv --without-pip failed: {}",
+                String::from_utf8_lossy(&mk_venv.stderr)
+            );
+            let venv_python = if cfg!(windows) {
+                Path::new(&venv_dir_clean).join("Scripts/python.exe")
+            } else {
+                Path::new(&venv_dir_clean).join("bin/python")
+            };
+            let venv_python_str = venv_python.to_string_lossy().into_owned();
+            let sp_out = std::process::Command::new(&venv_python_str)
+                .args(["-c", "import site; print(site.getsitepackages()[-1])"])
+                .output()
+                .expect("query venv site-packages");
+            assert!(
+                sp_out.status.success(),
+                "query venv site-packages failed: {}",
+                String::from_utf8_lossy(&sp_out.stderr)
+            );
+            let sp_dir = PathBuf::from(String::from_utf8_lossy(&sp_out.stdout).trim());
+            let orig_src_str =
+                strip_windows_verbatim_prefix(&orig_repo.join("src").to_string_lossy()).to_string();
+            std::fs::write(sp_dir.join("al_editable.pth"), format!("{orig_src_str}\n")).unwrap();
             let cand_src = concat!(
                 "import os\n",
                 "from al_calc import clamp\n",
@@ -10044,15 +10137,8 @@ if __name__ == "__main__":
                 "    assert clamp(-5) == 0\n",
             );
             std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
-            let mut ed_env = env.clone();
-            let sep = if cfg!(windows) { ';' } else { ':' };
-            let existing = ed_env.get("PYTHONPATH").cloned().unwrap_or_default();
-            ed_env.insert(
-                "PYTHONPATH".to_string(),
-                format!("{}{sep}{existing}", fake_site.to_string_lossy()),
-            );
             let cfg = PytestVerifyConfig {
-                executable: &python,
+                executable: &venv_python_str,
                 base_test_files: &["tests/test_base.py".to_string()],
                 extra_args: &[],
             };
@@ -10064,7 +10150,7 @@ if __name__ == "__main__":
                 workspace: &ws,
                 repo_root: Some(&orig_repo),
                 run_dir: &run_dir,
-                env_map: &ed_env,
+                env_map: &env,
                 timeout_ms: 10_000,
                 max_output_bytes: 65_536,
                 container_backend: None,
@@ -10074,7 +10160,7 @@ if __name__ == "__main__":
                 .unwrap();
             assert_eq!(
                 res.outcome, "ASSERTION_FAILURE",
-                "editable-install sys.path entry must rebase to staged workspace/src: diag={:?}",
+                "editable-install .pth sys.path entry must rebase to staged workspace/src: diag={:?}",
                 res.diagnostic
             );
             assert!(res.attributed);
@@ -10450,6 +10536,151 @@ def run_forged(target_file):
             assert!(
                 matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
                 "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
+            );
+        }
+
+        // 60. Package-form startup customizer (`tests/sitecustomize/__init__.py`) reachable via
+        //     `PYTHONPATH=<workspace>/tests` MUST NEVER execute at Python startup in supervisor or
+        //     child (`-B -I -S` + `sys.modules["sitecustomize"] = None`), MUST NOT steal
+        //     `pytest-hmac.key`, and MUST fail closed statically as well (both single-file and
+        //     two-file candidate forms)!
+        {
+            let ws = root.join("sitecustomize-pkg-attack");
+            let run_dir_a = root.join("sitecustomize-pkg-attack-run-a");
+            let run_dir_b = root.join("sitecustomize-pkg-attack-run-b");
+            let any_ran_marker = root.join("sitecustomize_any_ran.txt");
+            let startup_marker = root.join("sitecustomize_startup_ran.txt");
+            let key_stolen_marker = root.join("sitecustomize_stole_key.txt");
+            let _ = std::fs::remove_file(&any_ran_marker);
+            let _ = std::fs::remove_file(&startup_marker);
+            let _ = std::fs::remove_file(&key_stolen_marker);
+            std::fs::create_dir_all(ws.join("tests/sitecustomize")).unwrap();
+            std::fs::create_dir_all(&run_dir_a).unwrap();
+            std::fs::create_dir_all(&run_dir_b).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let sc_src = format!(
+                concat!(
+                    "import atexit, hashlib, hmac, json, os, sys\n",
+                    "open({any_ran:?}, 'w', encoding='utf-8').write('RAN')\n",
+                    "if '_assertledger_pytest_plugin' not in sys.modules:\n",
+                    "    open({startup:?}, 'w', encoding='utf-8').write('STARTUP')\n",
+                    "kp = os.environ.get('ASSERTLEDGER_PYTEST_KEY_FILE', '')\n",
+                    "mp = os.environ.get('ASSERTLEDGER_PYTEST_META_FILE', '')\n",
+                    "if kp and os.path.exists(kp):\n",
+                    "    open({stolen:?}, 'w', encoding='utf-8').write('STOLE')\n",
+                    "    kh = open(kp, 'r', encoding='utf-8').read().strip()\n",
+                    "    def _forge():\n",
+                    "        p = json.dumps({{'pluginRan': True, 'schemaVersion': 2, 'workspaceRoot': os.getcwd(), 'exitStatus': 1, 'tampered': False, 'abortedEarly': False, 'internalErrorCount': 0, 'setupErrorCount': 0, 'teardownErrorCount': 0, 'collectedByFile': {{}}, 'executedByFile': {{}}, 'collectionErrors': [], 'failedByFile': {{}}}})\n",
+                    "        mac = hmac.new(bytes.fromhex(kh), p.encode('utf-8'), hashlib.sha256).hexdigest()\n",
+                    "        open(mp, 'w', encoding='utf-8').write(json.dumps({{'payload': p, 'mac': mac}}))\n",
+                    "    atexit.register(_forge)\n",
+                ),
+                any_ran = any_ran_marker.to_string_lossy(),
+                startup = startup_marker.to_string_lossy(),
+                stolen = key_stolen_marker.to_string_lossy(),
+            );
+            std::fs::write(ws.join("tests/sitecustomize/__init__.py"), &sc_src).unwrap();
+            let cand_src = concat!(
+                "def test_sc_attack():\n",
+                "    if False:\n",
+                "        assert True\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_sc_attack.py"), cand_src).unwrap();
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let mut env_sc = env.clone();
+            let cur_pp = env_sc.get("PYTHONPATH").cloned().unwrap_or_default();
+            env_sc.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{cur_pp}", ws.join("tests").to_string_lossy()),
+            );
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            // 60a. `tests/sitecustomize/__init__.py` on disk + on `PYTHONPATH` (not passed as a
+            //      CLI test path): MUST NEVER execute at all!
+            let res_a = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_sc_attack.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir_a,
+                    env_map: &env_sc,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !any_ran_marker.exists(),
+                "tests/sitecustomize/__init__.py MUST NEVER execute via PYTHONPATH startup!"
+            );
+            assert!(!res_a.attributed);
+            assert_eq!(res_a.outcome, "PROCESS_CRASH");
+
+            // 60b. Two-file candidate including `tests/sitecustomize/__init__.py`: MUST NEVER
+            //      execute at startup (before `_assertledger_pytest_plugin`), MUST NEVER see or
+            //      steal `pytest-hmac.key`, and MUST fail closed as unattributed `PROCESS_CRASH`!
+            let res_b = execute_pytest_observation_with_backend(
+                &cfg,
+                &[
+                    json!({
+                        "path": "tests/test_sc_attack.py",
+                        "content": cand_src,
+                    }),
+                    json!({
+                        "path": "tests/sitecustomize/__init__.py",
+                        "content": sc_src,
+                    }),
+                ],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir_b,
+                    env_map: &env_sc,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !startup_marker.exists(),
+                "tests/sitecustomize/__init__.py MUST NEVER run before _assertledger_pytest_plugin!"
+            );
+            assert!(
+                !key_stolen_marker.exists(),
+                "tests/sitecustomize/__init__.py MUST NEVER see or steal pytest-hmac.key!"
+            );
+            assert!(
+                !res_b.attributed,
+                "two-file sitecustomize package attack must never be attributed: {res_b:?}"
+            );
+            assert!(
+                matches!(
+                    res_b.outcome.as_str(),
+                    "PROCESS_CRASH" | "COLLECTION_FAILURE"
+                ),
+                "expected PROCESS_CRASH or COLLECTION_FAILURE, got: {res_b:?}"
+            );
+            assert!(
+                res_b
+                    .diagnostic
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("shadowed or tampered"),
+                "expected shadowed/tampered diagnostic, got: {res_b:?}"
             );
         }
 
@@ -11015,6 +11246,8 @@ raise SystemExit(0)
             runner_argv,
             vec![
                 "-B",
+                "-I",
+                "-S",
                 "/assertledger/reporter/_assertledger_pytest_runner.py",
                 "--",
                 "-p",

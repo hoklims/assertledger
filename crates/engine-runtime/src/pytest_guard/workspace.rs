@@ -45,9 +45,12 @@ const FORBIDDEN_SHADOW_PACKAGES: &[&str] = &[
     "_pytest",
     "_assertledger_pytest_plugin",
     "_assertledger_pytest_runner",
+    "sitecustomize",
+    "usercustomize",
 ];
 
 const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
+    "site",
     "_hashlib",
     "hashlib",
     "hmac",
@@ -129,6 +132,21 @@ fn is_conftest_name(name_lower: &str) -> bool {
     name_lower == "conftest.py"
 }
 
+fn candidate_rel_has_forbidden_segment(trimmed_rel: &str) -> bool {
+    let mut segments = trimmed_rel.split('/').peekable();
+    let mut seg_idx = 0usize;
+    while let Some(seg) = segments.next() {
+        let is_last = segments.peek().is_none();
+        let seg_lower = seg.to_ascii_lowercase();
+        let is_root = seg_idx == 0;
+        if is_forbidden_shadow_entry(&seg_lower, is_root, !is_last) {
+            return true;
+        }
+        seg_idx += 1;
+    }
+    false
+}
+
 fn normalize_candidate_set(
     candidate_paths: &[String],
     candidate_sources: &HashMap<String, String>,
@@ -152,16 +170,23 @@ pub(crate) fn workspace_shadows_python_assertion_api(
 ) -> bool {
     let cand_keys = normalize_candidate_set(candidate_paths, candidate_sources);
 
+    for rel in candidate_paths {
+        let norm_rel = rel.replace('\\', "/");
+        let trimmed_rel = norm_rel.trim_start_matches("./");
+        if candidate_rel_has_forbidden_segment(trimmed_rel) {
+            return true;
+        }
+    }
+
     for (rel, content) in candidate_sources {
         let norm_rel = rel.replace('\\', "/");
         let trimmed_rel = norm_rel.trim_start_matches("./");
-        let is_root = !trimmed_rel.contains('/');
         let lower_name = trimmed_rel
             .rsplit('/')
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if is_forbidden_shadow_entry(&lower_name, is_root, false) {
+        if candidate_rel_has_forbidden_segment(trimmed_rel) {
             return true;
         }
         if source_shadows_python_assertion_api(content, is_conftest_name(&lower_name), true) {

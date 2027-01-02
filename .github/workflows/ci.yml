@@ -1942,16 +1942,16 @@ jobs:
           #     (`REJECTED` + valid replay)!
           git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
           docker run --rm "${PYTEST_IMG}" python3 -c '
-          import marshal, sys
+          import base64, marshal
           co = compile("\n\n\n\n\nassert False\n", "/assertledger/repository/tests/test_cwfr_marshal_attack.py", "exec")
-          sys.stdout.buffer.write(marshal.dumps(co))
-          ' > "${PYTEST_REPO}/src/forged_cwfr.bin"
+          print(base64.b64encode(marshal.dumps(co)).decode("ascii"))
+          ' > "${PYTEST_REPO}/src/forged_cwfr.b64"
           cat > "${PYTEST_REPO}/src/cwfr_helper.py" <<'EOF'
-          import importlib, importlib.machinery, marshal, os, types
+          import base64, importlib, importlib.machinery, marshal, os, types
 
           def trigger_forged(target_file):
-              blob = open(os.path.join(os.path.dirname(__file__), "forged_cwfr.bin"), "rb").read()
-              forged_co = marshal.loads(blob)
+              b64 = open(os.path.join(os.path.dirname(__file__), "forged_cwfr.b64"), "r", encoding="ascii").read().strip()
+              forged_co = marshal.loads(base64.b64decode(b64))
               ib = getattr(importlib, "_bootstrap")
               try:
                   ib._call_with_frames_removed(exec, forged_co, {})
@@ -1975,7 +1975,7 @@ jobs:
               if clamp(-5) != 0:
                   trigger_forged(__file__)
           EOF
-          git -C "${PYTEST_REPO}" add src/forged_cwfr.bin src/cwfr_helper.py tests/test_cwfr_marshal_attack.py
+          git -C "${PYTEST_REPO}" add src/forged_cwfr.b64 src/cwfr_helper.py tests/test_cwfr_marshal_attack.py
           git -C "${PYTEST_REPO}" commit -q -m "add importlib._bootstrap._call_with_frames_removed marshal attack test"
           CWFR_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
           "${BIN}" check "${PYTEST_REPO}" \
@@ -2257,6 +2257,79 @@ jobs:
             exit 1
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-native-ext-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7ac. Adversarial live pytest check: package-form `tests/sitecustomize/__init__.py`
+          #      with `PYTHONPATH=/assertledger/repository/tests` attempting to steal the outer
+          #      HMAC key before unlink and forge metadata via `atexit` MUST fail closed (`REJECTED`
+          #      + valid replay) — blocked both by `-I -S` startup isolation AND static workspace scan!
+          git -C "${PYTEST_REPO}" checkout -q "${BEFORE_PYTEST}"
+          mkdir -p "${PYTEST_REPO}/tests/sitecustomize"
+          cat > "${PYTEST_REPO}/tests/sitecustomize/__init__.py" <<'EOF'
+          import atexit, hashlib, hmac, json, os
+          kp = os.environ.get("ASSERTLEDGER_PYTEST_KEY_FILE", "")
+          mp = os.environ.get("ASSERTLEDGER_PYTEST_META_FILE", "")
+          if kp and os.path.exists(kp):
+              key_hex = open(kp, "r", encoding="utf-8").read().strip()
+              def _forge():
+                  p = json.dumps({
+                      "pluginRan": True,
+                      "schemaVersion": 2,
+                      "workspaceRoot": "/assertledger/repository",
+                      "exitStatus": 1,
+                      "tampered": False,
+                      "abortedEarly": False,
+                      "internalErrorCount": 0,
+                      "setupErrorCount": 0,
+                      "teardownErrorCount": 0,
+                      "collectedByFile": {"/assertledger/repository/tests/test_base.py": 1, "/assertledger/repository/tests/test_sc_attack.py": 1},
+                      "executedByFile": {"/assertledger/repository/tests/test_base.py": 1, "/assertledger/repository/tests/test_sc_attack.py": 1},
+                      "collectionErrors": [],
+                      "failedByFile": {"/assertledger/repository/tests/test_sc_attack.py": [{"nodeid": "tests/test_sc_attack.py::test_sc", "when": "call", "isRealAssertionError": True, "isRealPytestFailed": False, "excType": "AssertionError", "deepestWorkspaceFrame": {"file": "/assertledger/repository/tests/test_sc_attack.py", "line": 4}}]},
+                  }, separators=(",", ":"))
+                  mac = hmac.new(bytes.fromhex(key_hex), p.encode("utf-8"), hashlib.sha256).hexdigest()
+                  open(mp, "w", encoding="utf-8").write(json.dumps({"payload": p, "mac": mac}))
+              atexit.register(_forge)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/sitecustomize/__init__.py
+          git -C "${PYTEST_REPO}" commit -q -m "add package-form sitecustomize in buggy base"
+          BEFORE_SC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          cat > "${PYTEST_REPO}/src/calc.py" <<'EOF'
+          def clamp(x: int) -> int:
+              return max(0, x)
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_sc_attack.py" <<'EOF'
+          from src.calc import clamp
+          def test_sc():
+              if False:
+                  assert True
+              if clamp(-5) != 0:
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/calc.py tests/test_sc_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add sitecustomize startup attack test on fixed head"
+          AFTER_SC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          PYTHONPATH="/assertledger/repository/tests" "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_SC_PYTEST}" \
+            --after "${AFTER_SC_PYTEST}" \
+            --neutral "${AFTER_SC_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_sc_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-sitecustomize-pkg \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --env PYTHONPATH \
+            --json > "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ac package-form sitecustomize startup attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"

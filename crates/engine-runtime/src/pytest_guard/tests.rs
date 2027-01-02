@@ -915,3 +915,81 @@ fn workspace_scan_detects_nested_conftest_hijack_and_shadow_modules() {
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn workspace_scan_rejects_package_form_startup_customizers_and_root_site() {
+    let base = std::env::temp_dir().join(format!(
+        "assertledger-pyguard-sitecust-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("tests")).unwrap();
+    let test_src = "def test_ok():\n    assert 1 == 1\n";
+    std::fs::write(base.join("tests/test_ok.py"), test_src).unwrap();
+
+    let cand_paths = vec!["tests/test_ok.py".to_string()];
+    let mut cand_map = HashMap::new();
+    cand_map.insert("tests/test_ok.py".to_string(), test_src.to_string());
+    assert!(!workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+
+    // Package-form `sitecustomize` and `usercustomize` at root OR any nested subdir (e.g.
+    // `tests/sitecustomize/__init__.py` reached via `PYTHONPATH=/repo/tests`) plus root
+    // `site/` MUST fail closed on disk AND in overlay-only candidate sources!
+    for bad_rel in [
+        "sitecustomize/__init__.py",
+        "tests/sitecustomize/__init__.py",
+        "tests/sitecustomize/helper.py",
+        "usercustomize/__init__.py",
+        "src/usercustomize/__init__.py",
+        "site/__init__.py",
+        "site.py",
+    ] {
+        let mut overlay_paths = cand_paths.clone();
+        overlay_paths.push(bad_rel.to_string());
+        let mut overlay_map = cand_map.clone();
+        overlay_map.insert(bad_rel.to_string(), "X = 1\n".to_string());
+        assert!(
+            workspace_shadows_python_assertion_api(&base, &overlay_paths, &overlay_map),
+            "overlay scanner must reject startup customizer/site path {bad_rel}"
+        );
+
+        let disk_path = base.join(bad_rel);
+        if let Some(parent) = disk_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&disk_path, "X = 1\n").unwrap();
+        assert!(
+            workspace_shadows_python_assertion_api(&base, &cand_paths, &cand_map),
+            "disk scanner must reject startup customizer/site path {bad_rel}"
+        );
+        let _ = std::fs::remove_file(&disk_path);
+        if let Some(top) = bad_rel.split('/').next()
+            && top != "tests"
+            && top != "src"
+        {
+            let _ = std::fs::remove_dir_all(base.join(top));
+        } else {
+            let _ = std::fs::remove_dir_all(base.join("tests/sitecustomize"));
+            let _ = std::fs::remove_dir_all(base.join("src/usercustomize"));
+        }
+    }
+
+    // Nested `pkg/site/views.py` is legitimate app code and must remain allowed.
+    std::fs::create_dir_all(base.join("pkg/site")).unwrap();
+    std::fs::write(
+        base.join("pkg/site/views.py"),
+        "def index():\n    return 1\n",
+    )
+    .unwrap();
+    assert!(!workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
