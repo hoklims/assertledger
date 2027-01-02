@@ -7210,10 +7210,24 @@ if __name__ == "__main__":
             )
             .unwrap();
             let console_script = bin_dir.join("pytest");
+            let python_exec = std::process::Command::new(&python)
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    o.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                })
+                .filter(|s| !s.is_empty() && Path::new(s).is_absolute() && !s.contains(' '));
+            let shebang = match python_exec {
+                Some(abs) => format!("#!{abs}"),
+                None => format!("#!/usr/bin/env {python}"),
+            };
             std::fs::write(
                 &console_script,
                 format!(
-                    "#!{python}\nimport sys\nfrom pytest.__main__ import main\nif __name__ == '__main__':\n    sys.exit(main(sys.argv[1:]))\n"
+                    "{shebang}\nimport sys\nfrom pytest.__main__ import main\nif __name__ == '__main__':\n    sys.exit(main(sys.argv[1:]))\n"
                 ),
             )
             .unwrap();
