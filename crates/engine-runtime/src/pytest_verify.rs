@@ -897,6 +897,7 @@ def _install_recorder_hook(
     _REAL_TRACEBACK_TYPE = _al_types.TracebackType
     _REAL_FRAME_TYPE = _al_types.FrameType
     _REAL_CODE_TYPE = _al_types.CodeType
+    _REAL_FUNCTION_TYPE = _al_types.FunctionType
     _REAL_GEN_TYPE = _al_types.GeneratorType
     _REAL_MODULE_TYPE = _al_types.ModuleType
     _REAL_MAPPING_PROXY = _al_types.MappingProxyType
@@ -911,6 +912,7 @@ def _install_recorder_hook(
     _FRAME_BACK_GET = _REAL_FRAME_TYPE.f_back.__get__
     _FRAME_LASTI_GET = _REAL_FRAME_TYPE.f_lasti.__get__
     _FRAME_LOCALS_GET = _REAL_FRAME_TYPE.f_locals.__get__
+    _FRAME_TRACE_GET = _REAL_FRAME_TYPE.f_trace.__get__
     _GEN_CODE_GET = _REAL_GEN_TYPE.gi_code.__get__
     _CODE_FILENAME_GET = _REAL_CODE_TYPE.co_filename.__get__
     _CODE_BYTES_GET = _REAL_CODE_TYPE.co_code.__get__
@@ -1635,89 +1637,96 @@ def _install_recorder_hook(
     _PRE312_TRACE_ENABLED = [False]
     _PRE312_UNWIND_BY_FRAME = {}
 
-    def _pre312_trace(frame, event, arg):
-        if _FINISHED[0]:
-            return None
+    # Zero-closure, zero-state trace shim passed to `sys.settrace` on Python 3.10/3.11.
+    # Inspecting `sys.gettrace()` or `frame.f_trace` exposes ZERO closure cells (`__closure__
+    # is None`) and an isolated 2-key `__globals__` dict (`_audit` and `_self` only); all
+    # mutable `_EXC_TRACK` / `_PRE312_UNWIND_BY_FRAME` / `_TRUSTED_RUNNER_UNWIND_CODES` state
+    # stays strictly inside `_recorder_hook`'s uninspectable C audit-hook closure.
+    def _pre312_trace_proto(frame, event, arg):
         if event == "call":
             try:
                 frame.f_trace_lines = False
                 frame.f_trace_opcodes = False
-            except Exception:
+            except:
                 pass
-            return _pre312_trace
-        if event == "exception":
-            try:
-                et, ev, tb = arg
-                fid = _REAL_ID(frame)
-                if _is_tracked_exc(ev):
-                    eid = _REAL_ID(ev)
-                    rec = _REAL_DICT_GET(_EXC_TRACK, eid, None)
-                    if rec is None:
-                        prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
-                        if prev is not None and prev[0] != eid:
-                            prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
-                            if prec is not None and prec[1] == "unwinding":
-                                prec[1] = "tainted"
-                        if _REAL_LEN(_EXC_TRACK) < _EXC_TRACK_LIMIT:
-                            raw_code = _CODE_BYTES_GET(_FRAME_CODE_GET(frame))
-                            is_fresh = (
-                                _REAL_GET_IDENT() == _MAIN_THREAD_IDENT
-                                and tb is not None
-                                and _REAL_TYPE(tb) is _REAL_TRACEBACK_TYPE
-                                and _TB_NEXT_GET(tb) is None
-                                and _TB_FRAME_GET(tb) is frame
-                                and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
-                                and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
-                            )
-                            _EXC_TRACK[eid] = [ev, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], tb]
-                            if is_fresh:
-                                _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
-                    else:
-                        if rec[0] is not ev or rec[1] == "tainted":
-                            rec[1] = "tainted"
-                        else:
-                            prev_tb = rec[4]
-                            fc = _FRAME_CODE_GET(frame)
-                            if (
-                                _TB_NEXT_GET(tb) is prev_tb
-                                or fc in _TRUSTED_RUNNER_UNWIND_CODES
-                                or fc in _UNITTEST_ASYNC_LOOP_RUNNER_CODES
-                            ):
-                                rec[4] = tb
-                                _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
-                            else:
-                                rec[1] = "tainted"
-                else:
-                    prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
-                    if prev is not None:
-                        prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
-                        if prec is not None and prec[1] == "unwinding":
-                            prec[1] = "tainted"
-            except BaseException:
-                pass
-            return _pre312_trace
-        if event == "return":
-            try:
-                fid = _REAL_ID(frame)
+            return _self
+        _audit("_assertledger_pytest_tr", frame, event, arg)
+        return _self
+
+    _PRE312_SHIM_GLOBALS = {"_audit": _REAL_AUDIT}
+    _PRE312_TRACE_SHIM = _REAL_FUNCTION_TYPE(
+        _pre312_trace_proto.__code__,
+        _PRE312_SHIM_GLOBALS,
+        "_assertledger_pre312_trace",
+    )
+    _PRE312_SHIM_GLOBALS["_self"] = _PRE312_TRACE_SHIM
+    _PRE312_TRACE_SHIM_CODE = _PRE312_TRACE_SHIM.__code__
+    del _pre312_trace_proto
+
+    def _handle_pre312_exception(frame, et, ev, tb):
+        fid = _REAL_ID(frame)
+        if _is_tracked_exc(ev):
+            eid = _REAL_ID(ev)
+            rec = _REAL_DICT_GET(_EXC_TRACK, eid, None)
+            if rec is None:
                 prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
-                if prev is not None:
+                if prev is not None and prev[0] != eid:
+                    prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                    if prec is not None and prec[1] == "unwinding":
+                        prec[1] = "tainted"
+                if _REAL_LEN(_EXC_TRACK) < _EXC_TRACK_LIMIT:
+                    raw_code = _CODE_BYTES_GET(_FRAME_CODE_GET(frame))
+                    is_fresh = (
+                        _REAL_GET_IDENT() == _MAIN_THREAD_IDENT
+                        and tb is not None
+                        and _REAL_TYPE(tb) is _REAL_TRACEBACK_TYPE
+                        and _TB_NEXT_GET(tb) is None
+                        and _TB_FRAME_GET(tb) is frame
+                        and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
+                        and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
+                    )
+                    _EXC_TRACK[eid] = [ev, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], tb]
+                    if is_fresh:
+                        _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+            else:
+                if rec[0] is not ev or rec[1] == "tainted":
+                    rec[1] = "tainted"
+                else:
+                    prev_tb = rec[4]
                     fc = _FRAME_CODE_GET(frame)
-                    if fc not in _TRUSTED_RUNNER_UNWIND_CODES and fc not in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
-                        fl = _FRAME_LASTI_GET(frame)
-                        raw_code = _CODE_BYTES_GET(fc)
-                        is_normal_ret = (arg is not None) or (
-                            _RETURN_VALUE_OP >= 0
-                            and 0 <= fl < _REAL_LEN(raw_code)
-                            and raw_code[fl] == _RETURN_VALUE_OP
-                        )
-                        if is_normal_ret:
-                            prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
-                            if prec is not None and prec[1] == "unwinding":
-                                prec[1] = "tainted"
-            except BaseException:
-                pass
-            return None
-        return _pre312_trace
+                    if (
+                        _TB_NEXT_GET(tb) is prev_tb
+                        or fc in _TRUSTED_RUNNER_UNWIND_CODES
+                        or fc in _UNITTEST_ASYNC_LOOP_RUNNER_CODES
+                    ):
+                        rec[4] = tb
+                        _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                    else:
+                        rec[1] = "tainted"
+        else:
+            prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
+            if prev is not None:
+                prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                if prec is not None and prec[1] == "unwinding":
+                    prec[1] = "tainted"
+
+    def _handle_pre312_return(frame, arg):
+        fid = _REAL_ID(frame)
+        prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
+        if prev is not None:
+            fc = _FRAME_CODE_GET(frame)
+            if fc not in _TRUSTED_RUNNER_UNWIND_CODES and fc not in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
+                fl = _FRAME_LASTI_GET(frame)
+                raw_code = _CODE_BYTES_GET(fc)
+                is_normal_ret = (arg is not None) or (
+                    _RETURN_VALUE_OP >= 0
+                    and 0 <= fl < _REAL_LEN(raw_code)
+                    and raw_code[fl] == _RETURN_VALUE_OP
+                )
+                if is_normal_ret:
+                    prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                    if prec is not None and prec[1] == "unwinding":
+                        prec[1] = "tainted"
 
     def _set_pre312_trace(fn):
         _REAL_SETTRACE(fn)
@@ -2346,7 +2355,22 @@ def _install_recorder_hook(
                 ok = False
         if _PRE312_TRACE_ACTIVE[0]:
             try:
-                if _REAL_GETTRACE() is not _pre312_trace:
+                if _REAL_GETTRACE() is not _PRE312_TRACE_SHIM:
+                    ok = False
+            except Exception:
+                ok = False
+        if _MON_TOOL_ID[0] is None:
+            try:
+                _tg = _raw_attr(_PRE312_TRACE_SHIM, "__globals__", None)
+                if (
+                    _REAL_TYPE(_tg) is not _REAL_DICT
+                    or _tg is not _PRE312_SHIM_GLOBALS
+                    or _REAL_LEN(_tg) != 2
+                    or _REAL_DICT_GET(_tg, "_audit", None) is not _REAL_AUDIT
+                    or _REAL_DICT_GET(_tg, "_self", None) is not _PRE312_TRACE_SHIM
+                    or _raw_attr(_PRE312_TRACE_SHIM, "__code__", None) is not _PRE312_TRACE_SHIM_CODE
+                    or _raw_attr(_PRE312_TRACE_SHIM, "__closure__", _MISSING) is not None
+                ):
                     ok = False
             except Exception:
                 ok = False
@@ -2665,6 +2689,9 @@ def _install_recorder_hook(
             _fr_obj = _fr_entry[5]
             _fr_tb_lasti = _fr_entry[6]
             _fr_raw = _fr_entry[7]
+            if _PRE312_TRACE_ENABLED[0]:
+                if _FRAME_TRACE_GET(_fr_obj) is not _PRE312_TRACE_SHIM:
+                    return (None, "call", False)
             f_lasti = _FRAME_LASTI_GET(_fr_obj)
             if _REAL_TYPE(f_lasti) is not _REAL_INT:
                 return (None, "call", True)
@@ -2976,7 +3003,7 @@ def _install_recorder_hook(
             _ACTIVE_CALL_ITEMS.add(item_id)
             if _MON_TOOL_ID[0] is None and _REAL_CALLINFO_TYPE is not None:
                 try:
-                    _set_pre312_trace(_pre312_trace)
+                    _set_pre312_trace(_PRE312_TRACE_SHIM)
                     _PRE312_TRACE_ACTIVE[0] = True
                     _PRE312_TRACE_ENABLED[0] = True
                 except Exception:
@@ -3513,6 +3540,48 @@ def _install_recorder_hook(
                                 _pin_ws_code_tree(co)
             except BaseException:
                 pass
+            return
+        if event == "_assertledger_pytest_tr":
+            if _FINISHED[0] or _in_rec[0]:
+                return
+            try:
+                if not _PRE312_TRACE_ACTIVE[0] or _REAL_GET_IDENT() != _MAIN_THREAD_IDENT:
+                    _mark_tampered()
+                    return
+                tr_hf = _REAL_GETFRAME(1)
+                if tr_hf is None or _FRAME_CODE_GET(tr_hf) is not _PRE312_TRACE_SHIM_CODE:
+                    _mark_tampered()
+                    return
+                if _REAL_LEN(args) != 3:
+                    _mark_tampered()
+                    return
+                tr_frame, tr_event, tr_arg = args[0], args[1], args[2]
+                if _REAL_TYPE(tr_frame) is not _REAL_FRAME_TYPE or _FRAME_BACK_GET(tr_hf) is not tr_frame:
+                    _mark_tampered()
+                    return
+                if tr_event == "exception":
+                    if _REAL_TYPE(tr_arg) is not _REAL_TUPLE or _REAL_LEN(tr_arg) != 3:
+                        _mark_tampered()
+                        return
+                    tr_et, tr_ev, tr_tb = tr_arg[0], tr_arg[1], tr_arg[2]
+                    if tr_tb is None:
+                        if _is_tracked_exc(tr_ev):
+                            _mark_tampered()
+                            return
+                    elif (
+                        _REAL_TYPE(tr_tb) is not _REAL_TRACEBACK_TYPE
+                        or _TB_FRAME_GET(tr_tb) is not tr_frame
+                        or _TB_LASTI_GET(tr_tb) != _FRAME_LASTI_GET(tr_frame)
+                    ):
+                        _mark_tampered()
+                        return
+                    _handle_pre312_exception(tr_frame, tr_et, tr_ev, tr_tb)
+                elif tr_event == "return":
+                    _handle_pre312_return(tr_frame, tr_arg)
+                else:
+                    _mark_tampered()
+            except BaseException:
+                _mark_tampered()
             return
         if event != "_assertledger_pytest_ev" or _in_rec[0]:
             return
