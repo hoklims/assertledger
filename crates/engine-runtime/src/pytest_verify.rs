@@ -850,6 +850,7 @@ def _install_recorder_hook(
     workspace_root,
     plugin_file,
     trusted_framework_dirs,
+    trusted_import_dirs,
     trusted_bootstrap_code_ids,
     trusted_bootstrap_mod_ids,
     trusted_bootstrap_type_ids,
@@ -1019,6 +1020,8 @@ def _install_recorder_hook(
     _ut_testmethod = set()
     _ut_subtest = set()
     _ut_tpe = set()
+    _ut_feed = set()
+    _ut_run = set()
     _ut_classes = [getattr(_al_unittest, "TestCase", None), getattr(_al_unittest, "IsolatedAsyncioTestCase", None)]
     for _utc in _ut_classes:
         if _utc is None:
@@ -1029,6 +1032,8 @@ def _install_recorder_hook(
         _add_fn_code(_ut_teardown, getattr(_utc, "doCleanups", None))
         _add_fn_code(_ut_testmethod, getattr(_utc, "_callTestMethod", None))
         _add_fn_code(_ut_subtest, getattr(_utc, "subTest", None))
+        _add_fn_code(_ut_feed, getattr(_utc, "_feedErrorsToResult", None))
+        _add_fn_code(_ut_run, getattr(_utc, "run", None))
     _ut_case_mod = getattr(_al_unittest, "case", None)
     _ut_outcome_cls = getattr(_ut_case_mod, "_Outcome", None) if _ut_case_mod is not None else None
     if _ut_outcome_cls is not None:
@@ -1038,8 +1043,11 @@ def _install_recorder_hook(
     _UNITTEST_TESTMETHOD_CODES = frozenset(_ut_testmethod)
     _UNITTEST_SUBTEST_CODES = frozenset(_ut_subtest)
     _UNITTEST_TPE_CODES = frozenset(_ut_tpe)
+    _UNITTEST_FEED_ERRORS_CODES = frozenset(_ut_feed)
+    _UNITTEST_RUN_CODES = frozenset(_ut_run)
     _REAL_UNITTEST_CASE_TYPE = getattr(_al_unittest, "TestCase", None)
     _REAL_UNITTEST_SKIPTEST = getattr(_al_unittest, "SkipTest", None)
+    _REAL_UNITTEST_SUBTEST_TYPE = getattr(_ut_case_mod, "_SubTest", None) if _ut_case_mod is not None else None
 
     try:
         import _pytest.outcomes as _al_po
@@ -1220,7 +1228,7 @@ def _install_recorder_hook(
         _add_fn_code_tree(_runner_catch_codes, getattr(_REAL_RESULT_TYPE, "get_result", None))
     for _utc in _ut_classes:
         if _utc is not None:
-            for _m in ("run", "_callTestMethod", "_callMaybeAsync", "subTest"):
+            for _m in ("run", "_callTestMethod", "_callMaybeAsync", "subTest", "_feedErrorsToResult"):
                 _add_fn_code_tree(_runner_catch_codes, getattr(_utc, _m, None))
     for _c in _UNITTEST_TPE_CODES:
         _runner_catch_codes.add(_c)
@@ -1942,6 +1950,44 @@ def _install_recorder_hook(
         anc_entry = _REAL_DICT_GET(_PRE312_UNWIND_BY_FRAME, _REAL_ID(anc), None)
         return anc_entry is not None and anc_entry[0] == eid and _TB_NEXT_GET(tb) is anc_entry[1]
 
+    def _detect_pre312_ut_phase(frame):
+        cur = frame
+        hops = 0
+        while cur is not None and hops < 64:
+            hops += 1
+            fc = _FRAME_CODE_GET(cur)
+            if fc in _UNITTEST_SETUP_CODES:
+                return "setup"
+            if fc in _UNITTEST_TEARDOWN_CODES:
+                return "teardown"
+            if fc in _UNITTEST_TESTMETHOD_CODES:
+                return "call"
+            cur = _FRAME_BACK_GET(cur)
+        return None
+
+    def _find_pre312_subtest_owner(frame):
+        if _REAL_UNITTEST_SUBTEST_TYPE is None or _FRAME_CODE_GET(frame) not in _UNITTEST_TPE_CODES:
+            return None
+        try:
+            fl = _FRAME_LOCALS_GET(frame)
+        except Exception:
+            return None
+        if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+            return None
+        tc_obj = _FRAME_LOCALS_GET_KEY(fl, "test_case", None)
+        if _REAL_TYPE(tc_obj) is not _REAL_UNITTEST_SUBTEST_TYPE:
+            return None
+        f1 = _FRAME_BACK_GET(frame)
+        if f1 is None or _FRAME_CODE_GET(f1) not in _CTX_EXIT_CODES:
+            return None
+        f2 = _FRAME_BACK_GET(f1)
+        if f2 is None or _FRAME_CODE_GET(f2) not in _UNITTEST_SUBTEST_CODES:
+            return None
+        f3 = _FRAME_BACK_GET(f2)
+        if f3 is None or _FRAME_CODE_GET(f3) not in _CTX_EXIT_CODES:
+            return None
+        return _FRAME_BACK_GET(f3)
+
     def _handle_pre312_exception(frame, et, ev, tb):
         fid = _REAL_ID(frame)
         if _is_tracked_exc(ev):
@@ -1964,16 +2010,35 @@ def _install_recorder_hook(
                         and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
                         and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
                     )
-                    _EXC_TRACK[eid] = [ev, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], tb]
+                    ut_phase = _detect_pre312_ut_phase(frame) if is_fresh else None
+                    _EXC_TRACK[eid] = [ev, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], tb, ut_phase, None]
                     if is_fresh:
                         _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
             else:
                 if rec[0] is not ev or rec[1] == "tainted":
                     rec[1] = "tainted"
+                elif rec[1] == "subtest_caught":
+                    fc = _FRAME_CODE_GET(frame)
+                    if fc not in _TRUSTED_RUNNER_UNWIND_CODES and fc not in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
+                        rec[1] = "tainted"
                 else:
                     prev_tb = rec[4]
                     fc = _FRAME_CODE_GET(frame)
-                    if _is_pre312_ctx_exit_prop(frame, eid, ev, tb):
+                    if fc in _UNITTEST_TPE_CODES:
+                        owner_f = _find_pre312_subtest_owner(frame)
+                        if owner_f is not None:
+                            rec[1] = "subtest_caught"
+                            rec[4] = tb
+                            rec[6] = owner_f
+                            _PRE312_UNWIND_BY_FRAME.pop(_REAL_ID(owner_f), None)
+                            f1 = _FRAME_BACK_GET(frame)
+                            f2 = _FRAME_BACK_GET(f1) if f1 is not None else None
+                            if f2 is not None:
+                                _PRE312_UNWIND_BY_FRAME.pop(_REAL_ID(f2), None)
+                            return
+                        rec[4] = tb
+                        _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                    elif _is_pre312_ctx_exit_prop(frame, eid, ev, tb):
                         _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
                     elif fc in _CTX_EXIT_CODES or fc in _EXIT_STACK_CODES:
                         _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
@@ -2134,6 +2199,33 @@ def _install_recorder_hook(
         fn = _CODE_FILENAME_GET(code)
         if _REAL_TYPE(fn) is _REAL_STR and fn.startswith("<frozen "):
             return True
+        return False
+
+    def _is_trusted_import_artifact_rc(raw_val):
+        if raw_val is None:
+            return False
+        if _REAL_TYPE(raw_val) is _REAL_BYTES:
+            try:
+                ps = _REAL_OS_FSDECODE(raw_val)
+            except Exception:
+                return False
+        else:
+            ps, ok = _safe_path_str(raw_val)
+            if not ok:
+                return False
+        if not ps or ps.startswith("<"):
+            return False
+        try:
+            real_f = _REAL_OS_PATH_REALPATH(ps)
+        except Exception:
+            return False
+        if _is_within_workspace(real_f):
+            return False
+        norm_f = _REAL_OS_PATH_NORMCASE(real_f)
+        for td in trusted_import_dirs:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f == norm_d or norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
+                return True
         return False
 
     def _is_trusted_framework_filename(filename):
@@ -2470,7 +2562,7 @@ def _install_recorder_hook(
         "unittest.case",
         ("TestCase", "_Outcome"),
         [
-            ("TestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup", "doCleanups", "subTest", "assertEqual", "_baseAssertEqual", "fail")),
+            ("TestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup", "doCleanups", "subTest", "_feedErrorsToResult", "assertEqual", "_baseAssertEqual", "fail")),
             ("_Outcome", ("testPartExecutor",)),
         ],
     )
@@ -2895,7 +2987,7 @@ def _install_recorder_hook(
             return (None, None, None, False)
         return (et, ev, tb, True)
 
-    def _analyze_call_traceback(tb, exc_val, is_real_assert, is_real_failed, is_unittest_item, ut_method_codes, subtest_verified=False):
+    def _analyze_call_traceback(tb, exc_val, is_real_assert, is_real_failed, is_unittest_item, ut_method_codes, subtest_verified=False, subtest_deferred=False):
         if tb is None:
             return (None, "unittest_setup" if is_unittest_item and not subtest_verified else "call", False)
         if _REAL_TYPE(tb) is not _REAL_TRACEBACK_TYPE:
@@ -3016,7 +3108,21 @@ def _install_recorder_hook(
         # advanced into an `except` handler (defeats stale-traceback Future rethrows both
         # inside and outside subtests across Python 3.10-3.14).
         _subtest_owner_frame = None
-        if subtest_verified:
+        if subtest_deferred:
+            if not _PRE312_TRACE_ENABLED[0]:
+                return (None, "call", False)
+            _drec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(exc_val), None)
+            if (
+                _drec is None
+                or _drec[0] is not exc_val
+                or _drec[1] != "subtest_caught"
+                or _drec[2] is not innermost_tb
+                or _drec[5] != "call"
+                or _drec[6] is None
+            ):
+                return (None, "call", False)
+            _subtest_owner_frame = _drec[6]
+        elif subtest_verified:
             try:
                 _sf = _REAL_GETFRAME(1)
             except Exception:
@@ -3057,7 +3163,14 @@ def _install_recorder_hook(
                     and 0 <= f_lasti < _REAL_LEN(_fr_raw)
                     and _fr_raw[f_lasti] == _WITH_EXCEPT_START_OP
                 )
-                if not (is_reraise_end or is_subtest_with_exit):
+                is_deferred_subtest_owner_ret = (
+                    subtest_deferred
+                    and _fr_obj is _subtest_owner_frame
+                    and _RETURN_VALUE_OP >= 0
+                    and 0 <= f_lasti < _REAL_LEN(_fr_raw)
+                    and _fr_raw[f_lasti] == _RETURN_VALUE_OP
+                )
+                if not (is_reraise_end or is_subtest_with_exit or is_deferred_subtest_owner_ret):
                     return (None, "call", False)
         # On Python 3.12+ (PEP 669 sys.monitoring) and Python 3.10-3.11 (call-scoped
         # `f_trace_lines=False` tracer), cryptographically bind the credited assertion to an
@@ -3071,7 +3184,12 @@ def _install_recorder_hook(
                 return (None, "call", False)
             if _REAL_CALLINFO_TYPE is not None and rec[3] != _CUR_CALL_SEQ[0]:
                 return (None, "call", False)
-            allowed_states = ("unwinding", "runner_caught", "handled") if subtest_verified else ("unwinding", "runner_caught")
+            if subtest_deferred:
+                allowed_states = ("subtest_caught",)
+            elif subtest_verified:
+                allowed_states = ("unwinding", "runner_caught", "handled", "subtest_caught")
+            else:
+                allowed_states = ("unwinding", "runner_caught")
             if rec[1] not in allowed_states:
                 return (None, "call", False)
             if _MON_TOOL_ID[0] is not None and not subtest_verified and rec[4]:
@@ -3529,7 +3647,8 @@ def _install_recorder_hook(
                         is_real_failed,
                         is_ut,
                         ut_codes,
-                        subtest_verified=(subtest_kind == "subtest_call"),
+                        subtest_verified=(subtest_kind in ("subtest_call", "subtest_call_deferred")),
+                        subtest_deferred=(subtest_kind == "subtest_call_deferred"),
                     )
                     if tb_tampered:
                         _mark_tampered()
@@ -3837,6 +3956,10 @@ def _install_recorder_hook(
         saw_ut_setup_above = False
         saw_ut_teardown_above = False
         saw_ut_testmethod_above = False
+        saw_ut_feed_above = False
+        saw_ut_run_above = False
+        ut_feed_frame = None
+        saw_untrusted_above_subtest = False
         ancestor_call_when = None
         ancestor_call_item = None
         cur = outer
@@ -3855,6 +3978,8 @@ def _install_recorder_hook(
                     elif code in _SUBTEST_UT_DISPATCH_CODES:
                         subtest_mode = "unittest"
             else:
+                if _is_untrusted_code_obj(code):
+                    saw_untrusted_above_subtest = True
                 if code in _UNITTEST_TPE_CODES:
                     saw_ut_tpe_above = True
                 if code in _UNITTEST_SUBTEST_CODES:
@@ -3865,6 +3990,11 @@ def _install_recorder_hook(
                     saw_ut_teardown_above = True
                 if code in _UNITTEST_TESTMETHOD_CODES:
                     saw_ut_testmethod_above = True
+                if code in _UNITTEST_FEED_ERRORS_CODES and ut_feed_frame is None:
+                    saw_ut_feed_above = True
+                    ut_feed_frame = cur
+                if code in _UNITTEST_RUN_CODES:
+                    saw_ut_run_above = True
             if req_ancestors is not None and code in req_ancestors:
                 saw_required = True
                 if subtest_mode is not None and ancestor_call_when is None:
@@ -3883,15 +4013,53 @@ def _install_recorder_hook(
         if ancestor_call_when != "call":
             return (False, None, None)
         if subtest_mode == "unittest":
-            if not (saw_ut_tpe_above and saw_ut_subtest_above):
+            if saw_ut_tpe_above and saw_ut_subtest_above:
+                if saw_ut_setup_above:
+                    return (True, "subtest_ut_setup", ancestor_call_item)
+                if saw_ut_teardown_above:
+                    return (True, "subtest_ut_teardown", ancestor_call_item)
+                if not saw_ut_testmethod_above:
+                    return (True, "subtest_ut_setup", ancestor_call_item)
+                return (True, "subtest_call", ancestor_call_item)
+            # Python 3.10 deferred subTest reporting via `TestCase.run -> _feedErrorsToResult`:
+            # authenticate that every frame above `addSubTest` is trusted bootstrap stdlib/pytest
+            # code and classify setup/teardown/call from the raise-time recorded unittest phase.
+            if saw_ut_feed_above and saw_ut_run_above and not saw_untrusted_above_subtest and ut_feed_frame is not None:
+                try:
+                    ffl = _FRAME_LOCALS_GET(ut_feed_frame)
+                except Exception:
+                    return (False, None, None)
+                if _REAL_TYPE(ffl) is not _FRAME_LOCALS_TYPE:
+                    return (False, None, None)
+                f_exc_info = _FRAME_LOCALS_GET_KEY(ffl, "exc_info", _MISSING)
+                if f_exc_info is None:
+                    return (True, "subtest_call", ancestor_call_item)
+                if _REAL_TYPE(f_exc_info) is _REAL_TUPLE and _REAL_LEN(f_exc_info) == 3:
+                    f_ev = f_exc_info[1]
+                    f_tb = f_exc_info[2]
+                    f_rec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(f_ev), None)
+                    if f_rec is not None and f_rec[0] is f_ev and _REAL_LEN(f_rec) >= 7:
+                        if f_rec[5] == "setup":
+                            return (True, "subtest_ut_setup", ancestor_call_item)
+                        if f_rec[5] == "teardown":
+                            return (True, "subtest_ut_teardown", ancestor_call_item)
+                        if f_rec[5] == "call":
+                            return (True, "subtest_call_deferred", ancestor_call_item)
+                    t_cur = f_tb
+                    t_hops = 0
+                    while t_cur is not None and t_hops < 128:
+                        t_hops += 1
+                        if _REAL_TYPE(t_cur) is not _REAL_TRACEBACK_TYPE:
+                            break
+                        tc = _FRAME_CODE_GET(_TB_FRAME_GET(t_cur))
+                        if tc in _UNITTEST_SETUP_CODES:
+                            return (True, "subtest_ut_setup", ancestor_call_item)
+                        if tc in _UNITTEST_TEARDOWN_CODES:
+                            return (True, "subtest_ut_teardown", ancestor_call_item)
+                        t_cur = _TB_NEXT_GET(t_cur)
+                    return (True, "subtest_call_deferred", ancestor_call_item)
                 return (False, None, None)
-            if saw_ut_setup_above:
-                return (True, "subtest_ut_setup", ancestor_call_item)
-            if saw_ut_teardown_above:
-                return (True, "subtest_ut_teardown", ancestor_call_item)
-            if not saw_ut_testmethod_above:
-                return (True, "subtest_ut_setup", ancestor_call_item)
-            return (True, "subtest_call", ancestor_call_item)
+            return (False, None, None)
         return (True, "subtest_call", ancestor_call_item)
 
     def _recorder_hook(event, args):
@@ -3901,39 +4069,32 @@ def _install_recorder_hook(
             except BaseException:
                 pass
             return
+        if event == "import":
+            try:
+                if _REAL_LEN(args) >= 2 and args[1] is not None:
+                    if not _is_trusted_import_artifact_rc(args[1]):
+                        _mark_tampered()
+            except BaseException:
+                pass
+            return
         if event in ("marshal.loads", "marshal.load"):
             try:
                 cf = _REAL_GETFRAME(1)
                 cc = _FRAME_CODE_GET(cf) if cf is not None else None
-                _check_keys = None
                 if _BOOT_COMPILE_BYTECODE_CODE is not None and cc is _BOOT_COMPILE_BYTECODE_CODE:
-                    _check_keys = ("source_path", "bytecode_path")
-                elif _ARW_READ_PYC_CODE is not None and cc is _ARW_READ_PYC_CODE:
-                    _check_keys = ("source", "pyc")
-                if _check_keys is not None:
                     cfl = _FRAME_LOCALS_GET(cf)
                     if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
-                        for _mk in _check_keys:
-                            _mv = _FRAME_LOCALS_GET_KEY(cfl, _mk, None)
-                            if _mv is None:
-                                continue
-                            if _REAL_TYPE(_mv) is _REAL_BYTES:
-                                try:
-                                    _ps = _REAL_OS_FSDECODE(_mv)
-                                except Exception:
-                                    _ps = None
-                            else:
-                                _ps, _ok = _safe_path_str(_mv)
-                                if not _ok:
-                                    _ps = None
-                            if _ps and not _ps.startswith("<"):
-                                try:
-                                    _rf = _REAL_OS_PATH_REALPATH(_ps)
-                                except Exception:
-                                    _rf = ""
-                                if _is_within_workspace(_rf):
-                                    _mark_tampered()
-                                    break
+                        sp_v = _FRAME_LOCALS_GET_KEY(cfl, "source_path", None)
+                        bp_v = _FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)
+                        if (sp_v is not None and not _is_trusted_import_artifact_rc(sp_v)) or not _is_trusted_import_artifact_rc(bp_v):
+                            _mark_tampered()
+                elif _ARW_READ_PYC_CODE is not None and cc is _ARW_READ_PYC_CODE:
+                    cfl = _FRAME_LOCALS_GET(cf)
+                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                        sp_v = _FRAME_LOCALS_GET_KEY(cfl, "source", None)
+                        bp_v = _FRAME_LOCALS_GET_KEY(cfl, "pyc", None)
+                        if (sp_v is not None and not _is_trusted_import_artifact_rc(sp_v)) or not _is_trusted_import_artifact_rc(bp_v):
+                            _mark_tampered()
             except BaseException:
                 pass
             return
@@ -4055,6 +4216,7 @@ def _install_guard_hook(
     parent_pid,
     direct_fd,
     trusted_framework_dirs,
+    trusted_import_dirs,
     settrace_allowed_code_box=None,
     mock_loader_caller_codes=frozenset(),
 ):
@@ -4537,6 +4699,29 @@ def _install_guard_hook(
             rf = s
         return _is_within_ws(rf)
 
+    def _is_trusted_import_artifact_g(raw_fn):
+        s = _safe_path_str_g(raw_fn)
+        if not s or s.startswith("<"):
+            return False
+        try:
+            rf = _REAL_OS_PATH_REALPATH(s)
+        except Exception:
+            return False
+        if _is_within_ws(rf):
+            return False
+        cn = _clean_norm(rf)
+        if _is_blocked_norm(cn):
+            return False
+        for td_n in _temp_dir_norms:
+            if cn == td_n or cn.startswith(td_n + "/"):
+                return False
+        norm_f = _REAL_OS_PATH_NORMCASE(rf)
+        for td in trusted_import_dirs:
+            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
+            if norm_f == norm_d or norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
+                return True
+        return False
+
     def _valid_sfl_instance_g(ldr, expected_norm_rf):
         if _REAL_SOURCE_FILE_LOADER_TYPE_G is None or _REAL_TYPE(ldr) is not _REAL_SOURCE_FILE_LOADER_TYPE_G:
             return False
@@ -4993,13 +5178,21 @@ def _install_guard_hook(
             if _BOOT_COMPILE_BYTECODE_CODE_G is not None and ccode is _BOOT_COMPILE_BYTECODE_CODE_G:
                 cfl = _FRAME_LOCALS_GET(caller)
                 if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
-                    if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source_path", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)):
+                    sp = _FRAME_LOCALS_GET_KEY(cfl, "source_path", None)
+                    bp = _FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)
+                    if _is_workspace_filename_arg(sp) or _is_workspace_filename_arg(bp):
                         return "assertledger: workspace bytecode unmarshaling denied"
+                    if (sp is not None and not _is_trusted_import_artifact_g(sp)) or not _is_trusted_import_artifact_g(bp):
+                        return "assertledger: untrusted bytecode unmarshaling denied"
             elif _ARW_READ_PYC_CODE_G is not None and ccode is _ARW_READ_PYC_CODE_G:
                 cfl = _FRAME_LOCALS_GET(caller)
                 if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
-                    if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "pyc", None)):
+                    sp = _FRAME_LOCALS_GET_KEY(cfl, "source", None)
+                    bp = _FRAME_LOCALS_GET_KEY(cfl, "pyc", None)
+                    if _is_workspace_filename_arg(sp) or _is_workspace_filename_arg(bp):
                         return "assertledger: workspace pyc unmarshaling denied"
+                    if (sp is not None and not _is_trusted_import_artifact_g(sp)) or not _is_trusted_import_artifact_g(bp):
+                        return "assertledger: untrusted pyc unmarshaling denied"
             return None
         if event == "code.__new__":
             _getframe_tids.add(tid)
@@ -5055,6 +5248,9 @@ def _install_guard_hook(
                     or mod.startswith("_assertledger_pytest_runner.")
                 ):
                     return "assertledger: internal plugin import denied"
+            if _REAL_LEN(args) >= 2 and args[1] is not None:
+                if not _is_trusted_import_artifact_g(args[1]):
+                    return "assertledger: native extension import outside trusted environment denied"
         return None
 
     def _guard_hook(event, args):
@@ -5858,6 +6054,83 @@ def _bootstrap():
     for _cc in collect_ancestor_codes:
         _pin_code_tree(_cc)
 
+    _boot_temp_norms = set()
+    for _bt in (
+        "/tmp",
+        "/var/tmp",
+        "/dev/shm",
+        _al_os.environ.get("TMPDIR", ""),
+        _al_os.environ.get("TEMP", ""),
+        _al_os.environ.get("TMP", ""),
+        _al_pre_tempfile.gettempdir(),
+    ):
+        if isinstance(_bt, str) and _bt:
+            try:
+                _btn = _al_os.path.normcase(_al_os.path.realpath(_bt)).rstrip("/\\")
+                if _btn:
+                    _boot_temp_norms.add(_btn)
+            except Exception:
+                pass
+    if out_dir_raw:
+        try:
+            _odn = _al_os.path.normcase(_al_os.path.realpath(out_dir_raw)).rstrip("/\\")
+            if _odn:
+                _boot_temp_norms.add(_odn)
+        except Exception:
+            pass
+
+    def _is_boot_temp_dir(norm_p):
+        for _tn in _boot_temp_norms:
+            if norm_p == _tn or norm_p.startswith(_tn + _al_os.sep) or norm_p.startswith(_tn + "/"):
+                return True
+        return False
+
+    trusted_import_dirs = []
+
+    def _add_import_dir(path_val):
+        if not isinstance(path_val, str) or not path_val:
+            return
+        try:
+            d = _al_os.path.realpath(path_val)
+        except Exception:
+            return
+        if not d:
+            return
+        dn = _al_os.path.normcase(d).rstrip("/\\")
+        if not dn or _is_ws_path_entry(d) or _is_boot_temp_dir(dn):
+            return
+        if d not in trusted_import_dirs:
+            trusted_import_dirs.append(d)
+
+    for _td_i in trusted_framework_dirs:
+        _add_import_dir(_td_i)
+    try:
+        for _scp in _al_pre_sysconfig.get_paths().values():
+            _add_import_dir(_scp)
+    except Exception:
+        pass
+    for _px in (
+        getattr(_al_sys, "base_prefix", ""),
+        getattr(_al_sys, "base_exec_prefix", ""),
+        getattr(_al_sys, "prefix", ""),
+        getattr(_al_sys, "exec_prefix", ""),
+    ):
+        _add_import_dir(_px)
+    try:
+        import site as _al_pre_site
+        _assert_not_ws_mod(_al_pre_site, "site")
+        if hasattr(_al_pre_site, "getsitepackages"):
+            for _sp_d in _al_pre_site.getsitepackages():
+                _add_import_dir(_sp_d)
+        if hasattr(_al_pre_site, "getusersitepackages"):
+            _add_import_dir(_al_pre_site.getusersitepackages())
+    except RuntimeError:
+        raise
+    except Exception:
+        pass
+    for _ksp in _kept_sys_path:
+        _add_import_dir(_ksp)
+
     allowed_emit_code_box = [None]
     settrace_allowed_code_box = [None]
     _install_flusher_hook(
@@ -5874,6 +6147,7 @@ def _bootstrap():
         workspace_root,
         plugin_file,
         tuple(trusted_framework_dirs),
+        tuple(trusted_import_dirs),
         frozenset(_boot_code_ids),
         frozenset(_boot_mod_ids),
         frozenset(_boot_type_ids),
@@ -5900,6 +6174,7 @@ def _bootstrap():
         parent_pid,
         direct_out_fd,
         tuple(trusted_framework_dirs),
+        tuple(trusted_import_dirs),
         settrace_allowed_code_box,
         _mock_loader_caller_codes,
     )
@@ -7296,11 +7571,16 @@ fn classify_pytest_meta(inputs: &PytestClassifyInputs<'_>) -> Result<PytestVerif
                 || tally.candidate_collection_failure_count > 0)
             && proc_res.exit_code == Some(2);
         if !collection_only_interrupt {
+            let diag = if meta.tampered {
+                "pytest session aborted early after runtime tampering"
+            } else {
+                "pytest session aborted early"
+            };
             return Ok(pytest_outcome_from_process(
                 "PROCESS_CRASH",
                 proc_res,
                 0,
-                Some("pytest session aborted early".to_string()),
+                Some(diag.to_string()),
             ));
         }
     }
@@ -10094,6 +10374,85 @@ def run_forged(target_file):
             );
         }
 
+        // 59. Native extension (`_imp.create_dynamic`) and sourceless `.pyc` (`SourcelessFileLoader`)
+        //     imports outside trusted stdlib/venv directories (e.g. from temp dir) MUST fail closed
+        //     with `PermissionError` and mark the session tampered!
+        {
+            let ws = root.join("native-ext-and-pyc-attack");
+            let run_dir = root.join("native-ext-and-pyc-attack-run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                ws.join("src/ext_helper.py"),
+                concat!(
+                    "import _imp, importlib.machinery, importlib.util, os, tempfile\n",
+                    "def attempt_untrusted_imports():\n",
+                    "    td = tempfile.gettempdir()\n",
+                    "    so_p = os.path.join(td, 'al_offline_evil.so')\n",
+                    "    with open(so_p, 'wb') as fh:\n",
+                    "        fh.write(b'\\x7fELF')\n",
+                    "    try:\n",
+                    "        _imp.create_dynamic(importlib.machinery.ModuleSpec('al_offline_evil', None, origin=so_p))\n",
+                    "        return 'so_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    pyc_p = os.path.join(td, 'al_offline_evil.pyc')\n",
+                    "    with open(pyc_p, 'wb') as fh:\n",
+                    "        fh.write(importlib.util.MAGIC_NUMBER + b'\\x00' * 12 + b'0')\n",
+                    "    try:\n",
+                    "        importlib.machinery.SourcelessFileLoader('al_offline_evil_pyc', pyc_p).get_code('al_offline_evil_pyc')\n",
+                    "        return 'pyc_allowed'\n",
+                    "    except PermissionError:\n",
+                    "        pass\n",
+                    "    return 'blocked'\n",
+                ),
+            )
+            .unwrap();
+            let cand_src = concat!(
+                "from src.ext_helper import attempt_untrusted_imports\n",
+                "def test_native_ext():\n",
+                "    st = attempt_untrusted_imports()\n",
+                "    if st != 'blocked':\n",
+                "        assert False, st\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_ext_attack.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_ext_attack.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !res.attributed,
+                "untrusted native/pyc import must never be attributed: {res:?}"
+            );
+            assert!(
+                matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
+                "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -10263,6 +10622,9 @@ if cmd == "create":
         elif a.startswith("--env="):
             k, v = a.split("=", 1)[1].split("=", 1)
             env[k] = v
+    if not any(a.startswith("--tmpfs=/tmp:rw,nosuid,nodev,noexec,") for a in args):
+        sys.stderr.write("missing noexec on /tmp tmpfs mount\n")
+        raise SystemExit(2)
     if env.get("PYTHONDONTWRITEBYTECODE") != "1":
         sys.stderr.write("missing PYTHONDONTWRITEBYTECODE=1\n")
         raise SystemExit(2)

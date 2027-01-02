@@ -2187,6 +2187,77 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-pep667-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7ab. Adversarial live pytest check: `/tmp` MUST be mounted `noexec` AND native
+          #      extension (`_imp.create_dynamic` / `ExtensionFileLoader` from `/tmp/evil.so`)
+          #      plus untrusted sourceless `.pyc` (`SourcelessFileLoader` from `/tmp/evil.pyc`)
+          #      imports MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/native_ext_helper.py" <<'EOF'
+          import _imp, importlib.machinery, importlib.util, os, tempfile
+
+          def attempt_untrusted_native_and_pyc():
+              # 1. Confirm /tmp is mounted noexec at the kernel level
+              st = os.statvfs("/tmp")
+              if not (st.f_flag & os.ST_NOEXEC):
+                  return "tmp_is_exec"
+              # 2. Attempt _imp.create_dynamic from /tmp/evil.so (must be denied by audit hook!)
+              so_path = os.path.join(tempfile.gettempdir(), "al_evil_ext.so")
+              with open(so_path, "wb") as fh:
+                  fh.write(b"\x7fELF")
+              try:
+                  spec = importlib.machinery.ModuleSpec("al_evil_ext", None, origin=so_path)
+                  _imp.create_dynamic(spec)
+                  return "create_dynamic_allowed"
+              except PermissionError:
+                  pass
+              # 3. Attempt SourcelessFileLoader from /tmp/evil.pyc (must be denied by audit hook!)
+              pyc_path = os.path.join(tempfile.gettempdir(), "al_evil_mod.pyc")
+              with open(pyc_path, "wb") as fh:
+                  fh.write(importlib.util.MAGIC_NUMBER + b"\x00" * 12 + b"0")
+              try:
+                  ldr = importlib.machinery.SourcelessFileLoader("al_evil_mod", pyc_path)
+                  ldr.get_code("al_evil_mod")
+                  return "sourceless_pyc_allowed"
+              except PermissionError:
+                  pass
+              return "blocked"
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_native_ext_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.native_ext_helper import attempt_untrusted_native_and_pyc
+
+          def test_native_ext_and_noexec():
+              if clamp(-5) != 0:
+                  status = attempt_untrusted_native_and_pyc()
+                  if status != "blocked":
+                      assert False, status
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/native_ext_helper.py tests/test_native_ext_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add native extension import and noexec /tmp check"
+          NATIVE_EXT_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${NATIVE_EXT_PYTEST}" \
+            --neutral "${NATIVE_EXT_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_native_ext_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-native-ext \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-native-ext-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-native-ext-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ab native extension / noexec /tmp check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-native-ext-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-native-ext-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
