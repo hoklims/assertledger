@@ -171,6 +171,37 @@ fn python_test_filename_and_path_alignment_accepts_root_tests_and_rejects_prod_m
 }
 
 #[test]
+fn python_3_14_unittest_assertions_accepted_in_callsite_and_protected_from_shadowing() {
+    let test_path = Path::new("tests/test_py314_unittest.py");
+    let methods = [
+        "assertHasAttr",
+        "assertNotHasAttr",
+        "assertIsSubclass",
+        "assertNotIsSubclass",
+        "assertStartsWith",
+        "assertNotStartsWith",
+        "assertEndsWith",
+        "assertNotEndsWith",
+    ];
+    for method in methods {
+        let src = format!(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_m(self):\n        self.{method}('abc', 'z')\n"
+        );
+        assert!(
+            source_site_is_python_assertion_for_path(&src, Some(test_path), 4),
+            "Python 3.14 unittest method self.{method} must be accepted as assertion call site"
+        );
+        let shadow_src = format!(
+            "import unittest\nclass T(unittest.TestCase):\n    def {method}(self, *a):\n        return None\n"
+        );
+        assert!(
+            source_shadows_python_assertion_api(&shadow_src, false, true),
+            "shadowing Python 3.14 unittest method {method} must be rejected by policy"
+        );
+    }
+}
+
+#[test]
 fn callsite_allows_attribute_methods_named_compile_eval_or_exec() {
     let test_path = Path::new("tests/test_regex.py");
     let cases = [

@@ -1219,6 +1219,17 @@ def _install_recorder_hook(
         _runner_catch_codes.add(_c)
     _TRUSTED_RUNNER_CATCH_CODES = frozenset(_runner_catch_codes)
 
+    _ut_async_loop_runner_codes = set()
+    try:
+        import unittest.async_case as _al_uac_rc
+        _iac_cls = getattr(_al_uac_rc, "IsolatedAsyncioTestCase", None)
+        if _iac_cls is not None:
+            for _am in ("_asyncioLoopRunner", "_callAsync"):
+                _add_fn_code_tree(_ut_async_loop_runner_codes, getattr(_iac_cls, _am, None))
+    except Exception:
+        pass
+    _UNITTEST_ASYNC_LOOP_RUNNER_CODES = frozenset(_ut_async_loop_runner_codes)
+
     _runner_unwind_codes = set(_runner_catch_codes)
     for _mname, _mobj in list(_al_sys.modules.items()):
         if _mobj is None or _REAL_TYPE(_mname) is not _REAL_STR:
@@ -2061,7 +2072,7 @@ def _install_recorder_hook(
     _snap_module(
         "unittest.async_case",
         ("IsolatedAsyncioTestCase",),
-        [("IsolatedAsyncioTestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup"))],
+        [("IsolatedAsyncioTestCase", ("run", "_callSetUp", "_callTestMethod", "_callMaybeAsync", "_callAsync", "_asyncioLoopRunner", "_callTearDown", "_callCleanup"))],
     )
     _snap_module(
         "signal",
@@ -2465,6 +2476,8 @@ def _install_recorder_hook(
             for _fr_entry in frames:
                 _fr_code = _fr_entry[4]
                 if _fr_code in _TRUSTED_RUNNER_UNWIND_CODES:
+                    continue
+                if is_unittest_item and saw_ut_testmethod and _fr_code in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
                     continue
                 _fr_obj = _fr_entry[5]
                 _fr_tb_lasti = _fr_entry[6]
