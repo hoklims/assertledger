@@ -9,9 +9,9 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 [Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.19.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Native `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
+**v3.20.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · 6 native adapters (`node:test`, `bun:test`, `vitest`, `jest`, `cargo-test`, `pytest`) · Schema v7.0.0 · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.19.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.20.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Cargo,
 Vitest, Bun, Node.js, or Docker are only needed as target runtimes when verifying repositories.
@@ -80,7 +80,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.19.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.20.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -291,8 +291,32 @@ AssertLedger v3.12.0 adds first-class fail-closed adapters for **Cargo (`cargo-t
   or `.cmd` shims), classifying syntax/transform errors as `COMPILE_FAILURE`, `unhandledErrors` as
   `COLLECTION_FAILURE`, `TypeError`/`ReferenceError`/generic `Error` crashes as `PROCESS_CRASH`,
   and attributing only genuine Vitest/Chai/Node `AssertionError` failures in candidate files.
-- Both work with `assertledger verify` (`schemaVersion: "6.0.0"`), `assertledger check` (auto-detecting
+- Both work with `assertledger verify` (`schemaVersion: "6.0.0"` or `"7.0.0"`), `assertledger check` (auto-detecting
   `.rs` files and `vitest` imports), and `assertledger doctor` / `init`.
+
+### Native Jest (`jest`) & Python (`pytest`) — Schema v7.0.0
+
+AssertLedger v3.20.0 expands native fail-closed verification to **6 official adapters** via
+additive schema `7.0.0` (`assertledger schema verification-request-v7` / `evidence-manifest-v7`,
+while keeping all 62 v1–v6 schemas byte-identical):
+
+- **`jest`** (JavaScript/TypeScript): runs `jest --runInBand --no-cache --watchAll=false` directly
+  via `node` (zero shells or `.cmd` shims) with an Oxc `@jest/globals` integrity guard, frozen
+  `node:assert` preload, proxy-safe CommonJS reporter, and Docker container isolation.
+- **`pytest`** (Python): runs `pytest` with a pure-Rust Python 3 integrity guard, hardened
+  2-process coordinator/plugin HMAC isolation, audit/monitoring capability revocation, and Docker
+  container isolation.
+
+### Zero-Friction Daily Proof Loop (`check --changed`, `--neutral auto`, `--mode dev|release`)
+
+- `assertledger check --changed` automatically resolves `--base auto` (`@{upstream}` or closest
+  merge-base), changed regression tests, and a fail-closed disjoint `--neutral auto` ancestor
+  (`GIT_NEUTRAL_AUTO_NOT_FOUND` if none exists).
+- `--mode dev` (`requiredAttempts: 1`) speeds up in-progress checks and labels outputs
+  `[DEV / 1 attempt — not release-sealed]`; `hook git --strict` continues to refuse dev manifests
+  (`DEV_PROOF_NOT_RELEASE_SEALED`) until sealed with the default `--mode release` (`requiredAttempts: 2`).
+- The official GitHub Action defaults `neutral` to `"auto"` on `pull_request` events and supports
+  an optional `mode` input while preserving its security guard against unsandboxed PR comments.
 
 ### Standalone Proof Engine (zero hooks, zero gate duplication)
 

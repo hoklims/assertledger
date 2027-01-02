@@ -184,7 +184,7 @@
         <div class="wrap">
           <h2 class="sec-heading" id="install-title" data-i18n="spec.title">Install, connect an agent, or wire CI.</h2>
           <p class="sec-lead" data-i18n="spec.lead">
-            AssertLedger ships as a standalone pure-Rust binary with SHA-256 checksums, SLSA build provenance, and a read-only MCP server out of the box.
+            AssertLedger ships as a standalone pure-Rust binary with 6 native fail-closed adapters (node:test, bun:test, vitest, jest, cargo-test, pytest), SHA-256 checksums, SLSA build provenance, a zero-friction daily loop (<code>check --changed --neutral auto</code>), and a read-only MCP server out of the box.
           </p>
 
           <div class="spec-sheet">
@@ -218,8 +218,8 @@
               <div class="spec-group">
                 <span class="spec-group__label" data-i18n="spec.slsaLabel">Verify SLSA release attestation</span>
                 <div class="spec-cmd">
-                  <code>gh attestation verify assertledger-v3.19.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger</code>
-                  <button type="button" class="btn btn--copy" data-copy="gh attestation verify assertledger-v3.19.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger">
+                  <code>gh attestation verify assertledger-v3.20.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger</code>
+                  <button type="button" class="btn btn--copy" data-copy="gh attestation verify assertledger-v3.20.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger">
                     <span data-i18n="copy">Copy</span>
                   </button>
                 </div>
@@ -325,7 +325,7 @@
     <footer class="footer">
       <div class="wrap footer__in">
         <div class="footer__specs">
-          <span>AssertLedger v<span data-version>3.19.0</span></span>
+          <span>AssertLedger v<span data-version>3.20.0</span></span>
           <span>~7 ms warm CLI</span>
           <span>#![forbid(unsafe_code)]</span>
           <span>MIT</span>

@@ -1,5 +1,48 @@
 # Changelog
 
+## [3.20.0] - 2027-01-02
+
+AssertLedger v3.20.0 expands native fail-closed verification to **6 official adapters**
+(`node:test`, `bun:test`, `vitest`, `jest`, `cargo-test`, `pytest`) via additive schema `7.0.0`,
+eliminates daily plumbing with `check --changed --neutral auto` and `--mode dev|release`, and adds
+a reproducible public agent-bug showcase with a standalone Proof Explorer page:
+
+- **Additive `v7.0.0` verification/manifest & `v5.0.0` repository-init schemas (`#200`)**:
+  - Adds `verification-request.v7.json`, `evidence-manifest.v7.json`,
+    `repository-init-config.v5.json`, `repository-init-lock.v5.json`, and
+    `repository-init-result.v5.json` identically under `schemas/` and `crates/contracts/schemas/`
+    for native `jest` and `pytest` adapters (67 embedded schemas total).
+  - Keeps all 62 existing v1–v6 schemas and fixtures 100% byte-for-byte immutable and SHA-256
+    locked.
+- **Zero-friction daily proof loop (`#201`, `HOK-1434`)**:
+  - Adds `--changed` and `--base <REF|auto>` to `assertledger check`, resolving `@{upstream}` or
+    closest merge-base and auto-discovering changed regression test files.
+  - Adds fail-closed `--neutral auto` disjoint-ancestor selection (`GIT_NEUTRAL_AUTO_NOT_FOUND`
+    when no zero-overlap non-manifest ancestor exists).
+  - Adds `--mode <release|dev>` (`requiredAttempts: 2` default vs `1` dev), clearly labeling dev
+    manifests (`[DEV / 1 attempt — not release-sealed]`) while keeping `hook git --strict`
+    enforced (`DEV_PROOF_NOT_RELEASE_SEALED`) and treating agent `Stop` hooks as advisory.
+  - Updates `action.yml` to default `neutral` to `"auto"` on `pull_request` events and accept an
+    optional `mode` input while preserving the security guard against unsandboxed PR comments.
+- **Native fail-closed `jest` adapter with Docker container isolation (`#202`, `HOK-1403`)**:
+  - Extends `js_guard` with `JsGuardProfile::Jest` (`@jest/globals` and safe `jest.*` helpers
+    while blocking `jest.spyOn(expect, ...)`, `matcherResult`, and global assertion tampering).
+  - Adds argv-only `jest_verify.rs` with frozen `node:assert` preload, proxy-safe CommonJS
+    reporter, V8 stack-frame attribution, and live Docker `Container CI` E2E verification.
+- **Native fail-closed `pytest` adapter with Docker container isolation (`#203`, `HOK-2069`)**:
+  - Adds pure-Rust Python 3 integrity guard (`crates/engine-runtime/src/pytest_guard/`, zero new
+    external crates) blocking symlinks, `.pyc`/`.so`/`.pth`/`.whl`, stdlib/`sitecustomize`/
+    `conftest.py` hijacks, and forged assertions.
+  - Adds hardened 2-process coordinator/plugin HMAC isolation (`PR_SET_DUMPABLE=0`, consume-and-
+    unlink key, PEP 578 audit/monitoring capability revocation) and live Docker `Container CI` E2E
+    verification (`python:3.13-slim` + `pytest==8.3.5`, zero leaked containers).
+- **Reproducible public agent-bug showcase (`#204`)**:
+  - Adds `examples/agent-bug-showcase/` with real sealed, replay-valid `manifest.json` proofs for
+    `node-test`, `bun-test`, and `cargo-test` (contrasting `WEAK_ORACLE`, `PROCESS_CRASH`, and
+    `VERIFIED`), plus schema v7 recipes for `pytest` and `jest`.
+  - Publishes standalone interactive Proof Explorer `site/showcase.html` (emitted directly from the
+    sealed `node-test` manifest) linked from `site/index.html`, `README.md`, and `README.fr.md`.
+
 ## [3.19.0] - 2027-01-01
 
 AssertLedger v3.19.0 accelerates Docker container verification by 1.5–2×, supports file

@@ -9,9 +9,9 @@ Vous obtenez un verdict, les observations qui le justifient et un fichier de pre
 
 [Démarrage rapide](#démarrage-rapide-3-étapes) · [Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
 
-**v3.19.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Adaptateurs natifs `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
+**v3.20.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · 6 adaptateurs natifs (`node:test`, `bun:test`, `vitest`, `jest`, `cargo-test`, `pytest`) · Schéma v7.0.0 · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.19.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
+AssertLedger v3.20.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
 l’alias historique `testforge`), compilé depuis un workspace Cargo de 12 crates (`Cargo.toml` +
 `crates/*`). Installer ou contribuer à AssertLedger ne nécessite **aucun outil Node.js ni
 TypeScript** : Cargo, Vitest, Bun, Node.js ou Docker ne servent que de runtimes cibles pour
@@ -82,7 +82,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, édition 2024) :
   ```sh
-  git clone --branch v3.19.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.20.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -308,8 +308,33 @@ AssertLedger v3.12.0 ajoute deux adaptateurs natifs fail-closed pour **Cargo (`c
   shell ni wrapper `.cmd`), classe les erreurs de syntaxe/transform en `COMPILE_FAILURE`, les
   `unhandledErrors` en `COLLECTION_FAILURE`, les `TypeError`/`ReferenceError`/`Error` génériques en
   `PROCESS_CRASH`, et n’attribue que les vrais `AssertionError` Vitest/Chai/Node des fichiers candidats.
-- Les deux fonctionnent avec `assertledger verify` (`schemaVersion: "6.0.0"`), `assertledger check`
+- Les deux fonctionnent avec `assertledger verify` (`schemaVersion: "6.0.0"` ou `"7.0.0"`), `assertledger check`
   (détection auto des fichiers `.rs` et des imports `vitest`) et `assertledger doctor` / `init`.
+
+### Jest (`jest`) et Python (`pytest`) natifs — Schéma v7.0.0
+
+AssertLedger v3.20.0 porte la vérification native fail-closed à **6 adaptateurs officiels** via
+le schéma additif `7.0.0` (`assertledger schema verification-request-v7` / `evidence-manifest-v7`,
+les 62 schémas v1–v6 restant identiques à l’octet près) :
+
+- **`jest`** (JavaScript/TypeScript) : exécute `jest --runInBand --no-cache --watchAll=false`
+  directement via `node` (sans shell ni wrapper `.cmd`) avec un garde Oxc `@jest/globals`,
+  préchargement `node:assert` gelé, reporter CommonJS résistant aux proxys et isolation Docker.
+- **`pytest`** (Python) : exécute `pytest` avec un garde d’intégrité Python 3 en Rust pur,
+  isolation HMAC durcie à deux processus coordinateur/plugin, révocation des capacités
+  audit/monitoring et isolation Docker.
+
+### Boucle quotidienne sans friction (`check --changed`, `--neutral auto`, `--mode dev|release`)
+
+- `assertledger check --changed` résout automatiquement `--base auto` (`@{upstream}` ou
+  `merge-base` le plus proche), les tests modifiés et un ancêtre `--neutral auto` disjoint en
+  fail-closed (`GIT_NEUTRAL_AUTO_NOT_FOUND` si introuvable).
+- `--mode dev` (`requiredAttempts: 1`) accélère les vérifications en cours et affiche
+  `[DEV / 1 attempt — not release-sealed]` ; `hook git --strict` continue de refuser tout manifeste
+  dev (`DEV_PROOF_NOT_RELEASE_SEALED`) tant qu’il n’est pas scellé en `--mode release` (défaut,
+  `requiredAttempts: 2`).
+- L’Action GitHub officielle utilise `neutral: auto` par défaut sur `pull_request` et accepte
+  l’option `mode` tout en conservant sa protection contre les commentaires PR non sandboxés.
 
 ### Moteur de preuve autonome (sans hooks, zéro doublon avec votre porte qualité)
 
