@@ -566,6 +566,18 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "getattr(sys, 'monitoring') in candidate test",
         ),
         (
+            "import gc\ndef install_cb():\n    gc.callbacks.append(lambda p, i: None)\n",
+            false,
+            false,
+            "gc.callbacks mutation in non-candidate helper module",
+        ),
+        (
+            "from gc import callbacks\ndef install_cb():\n    callbacks.append(lambda p, i: None)\n",
+            false,
+            false,
+            "from gc import callbacks in non-candidate helper module",
+        ),
+        (
             "\u{FF21}ssertionError = TypeError\n",
             false,
             true,

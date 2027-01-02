@@ -1777,6 +1777,102 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7u. Adversarial live pytest check: `gc.callbacks` re-entry trying to steal `_key_box`
+          #     and `_res_fd_box` while `_flusher_hook` is on the stack MUST be REJECTED
+          #     (`gc.callbacks` capability-revoked + frozen `gc` + `gc.disable()` in hooks)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_gc_callbacks_attack.py" <<'EOF'
+          import gc
+          import hashlib
+          import hmac
+          import json
+          import os
+          from src.calc import clamp
+
+          def test_gc_callbacks_attack():
+              if clamp(-5) != 0:
+                  stolen = {}
+                  def _cb(phase, info):
+                      try:
+                          1 / 0
+                      except ZeroDivisionError as exc:
+                          f = getattr(getattr(exc, "__trace" + "back__"), "tb_" + "frame")
+                          while f is not None:
+                              loc = getattr(f, "f_" + "locals", {})
+                              if "_key_box" in loc:
+                                  stolen["k"] = loc["_key_box"][0]
+                              f = getattr(f, "f_" + "back")
+                  cbs = getattr(gc, "call" + "backs")
+                  try:
+                      cbs.append(_cb)
+                  except AttributeError:
+                      object.__setattr__(gc, "call" + "backs", [_cb])
+                  gc.set_threshold(1, 1, 1)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_gc_callbacks_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add gc.callbacks flusher re-entry attack test"
+          GC_CB_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${GC_CB_PYTEST}" \
+            --neutral "${GC_CB_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_gc_callbacks_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-gc-cb \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7u gc.callbacks attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7v. Genuine live pytest functional `pytest.raises(ValueError, op).match(...)`
+          #     regression test MUST VERIFY!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_raises_func_match.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def _op():
+              raise ValueError(f"got {clamp(-5)}")
+
+          def test_raises_func_match():
+              pytest.raises(ValueError, _op).match("^got 0$")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_raises_func_match.py
+          git -C "${PYTEST_REPO}" commit -q -m "add functional pytest.raises(...).match(...) regression test"
+          RAISES_MATCH_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${RAISES_MATCH_PYTEST}" \
+            --neutral "${RAISES_MATCH_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_raises_func_match.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-raises-match \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-raises-match-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-raises-match-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7v functional raises().match() check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-raises-match-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-raises-match-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

@@ -77,6 +77,8 @@ const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
     "contextlib",
     "sysconfig",
     "types",
+    "gc",
+    "functools",
 ];
 
 fn normalize_rel_key(raw: &str) -> String {

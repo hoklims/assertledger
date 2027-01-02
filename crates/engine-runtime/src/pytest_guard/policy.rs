@@ -164,6 +164,8 @@ fn is_protected_dotted_patch_target(target: &str) -> bool {
         || trimmed.starts_with("sys.modules.")
         || trimmed == "sys.monitoring"
         || trimmed.starts_with("sys.monitoring.")
+        || trimmed == "gc.callbacks"
+        || trimmed.starts_with("gc.callbacks.")
         || trimmed.ends_with(".AssertionError")
 }
 
@@ -366,6 +368,14 @@ fn check_from_import_item(
         aliases.sys_modules_names.insert(bound.to_string());
     }
     if mod_path == "sys" && orig == "monitoring" {
+        return true;
+    }
+    if mod_path == "gc"
+        && matches!(
+            orig,
+            "callbacks" | "get_objects" | "get_referents" | "get_referrers"
+        )
+    {
         return true;
     }
     if mod_path == "os" && orig == "_exit" {
@@ -1095,6 +1105,18 @@ fn check_sys_monitoring_access(tokens: &[PyToken], aliases: &FileAliases) -> boo
                 | "clear_tool_id"
                 | "restart_events"
         ) {
+            return true;
+        }
+        if tok.text == "gc"
+            && tokens.get(i + 1).is_some_and(|t| t.text == ".")
+            && tokens.get(i + 2).is_some_and(|t| {
+                t.kind == PyTokenKind::Ident
+                    && matches!(
+                        t.text.as_str(),
+                        "callbacks" | "get_objects" | "get_referents" | "get_referrers"
+                    )
+            })
+        {
             return true;
         }
     }

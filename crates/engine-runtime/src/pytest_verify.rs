@@ -571,6 +571,8 @@ def _install_flusher_hook(
         _al_os,
         _al_socket,
         _al_sys,
+        _al_gc,
+        _al_signal,
     ) = pre_mods
 
     _key_box = [ipc_key]
@@ -586,8 +588,24 @@ def _install_flusher_hook(
     _REAL_BOOL = _al_builtins.bool
     _REAL_INT = _al_builtins.int
     _REAL_BYTES = _al_builtins.bytes
+    _REAL_TUPLE = _al_builtins.tuple
+    _REAL_LEN = _al_builtins.len
     _REAL_MEMORYVIEW = _al_builtins.memoryview
     _REAL_GETFRAME = _al_sys._getframe
+    _REAL_GC_ISENABLED = _al_gc.isenabled
+    _REAL_GC_DISABLE = _al_gc.disable
+    _REAL_GC_ENABLE = _al_gc.enable
+    _SIGMASK_FN = getattr(_al_signal, "pthread_sigmask", None)
+    _SIG_BLOCK = getattr(_al_signal, "SIG_BLOCK", None)
+    _SIG_SETMASK = getattr(_al_signal, "SIG_SETMASK", None)
+    _unblockable = set()
+    for _ub in ("SIGKILL", "SIGSTOP"):
+        _s = getattr(_al_signal, _ub, None)
+        if _s is not None:
+            _unblockable.add(_s)
+    _BLOCKABLE_SIGS = frozenset(
+        s for s in getattr(_al_signal, "valid_signals", lambda: ())() if s not in _unblockable
+    )
     _REAL_HMAC_DIGEST = _al_c_hashlib.hmac_digest
     _REAL_BYTES_HEX = _REAL_BYTES.hex
     _REAL_STR_ENCODE = _REAL_STR.encode
@@ -685,7 +703,19 @@ def _install_flusher_hook(
     def _flusher_hook(event, args):
         if event != "_assertledger_pytest_emit" or _closed_box[0]:
             return
+        prev_mask = None
+        was_gc = False
         try:
+            if _SIGMASK_FN is not None:
+                try:
+                    prev_mask = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+                except BaseException:
+                    prev_mask = None
+            was_gc = _REAL_GC_ISENABLED()
+            if was_gc:
+                _REAL_GC_DISABLE()
+            gc_cbs = getattr(_al_gc, "callbacks", None)
+            gc_tampered = _REAL_TYPE(gc_cbs) is not _REAL_TUPLE or _REAL_LEN(gc_cbs) != 0
             caller = _REAL_GETFRAME(1)
             expected_code = allowed_emit_code_box[0]
             if caller is None or expected_code is None or caller.f_code is not expected_code:
@@ -693,7 +723,9 @@ def _install_flusher_hook(
             if not args or _REAL_TYPE(args[0]) is not _REAL_STR:
                 return
             ev_str = args[0]
-            is_final = len(args) > 1 and args[1] is True
+            is_final = _REAL_LEN(args) > 1 and args[1] is True
+            if gc_tampered and not is_final:
+                ev_str = '{"op":"tampered"}'
             key = _key_box[0]
             if key is None:
                 return
@@ -735,14 +767,29 @@ def _install_flusher_hook(
                     _flush_direct(key, fd_direct)
         except BaseException:
             pass
+        finally:
+            if was_gc:
+                try:
+                    _REAL_GC_ENABLE()
+                except BaseException:
+                    pass
+            if prev_mask is not None:
+                try:
+                    _SIGMASK_FN(_SIG_SETMASK, prev_mask)
+                except BaseException:
+                    pass
 
     _al_sys.addaudithook(_flusher_hook)
 
 
 def _install_sigshield_hooks():
+    import gc as _al_gc
     import signal as _al_signal
     import sys as _al_sys
 
+    _REAL_GC_ISENABLED = _al_gc.isenabled
+    _REAL_GC_DISABLE = _al_gc.disable
+    _REAL_GC_ENABLE = _al_gc.enable
     _SIGMASK_FN = getattr(_al_signal, "pthread_sigmask", None)
     _SIG_BLOCK = getattr(_al_signal, "SIG_BLOCK", None)
     _SIG_SETMASK = getattr(_al_signal, "SIG_SETMASK", None)
@@ -756,28 +803,37 @@ def _install_sigshield_hooks():
     )
     _depth_box = [0]
     _saved_mask_box = [None]
+    _saved_gc_box = [False]
 
     def _sigshield_hook(event, args):
-        if event != "_assertledger_pytest_ev" or _SIGMASK_FN is None:
+        if event != "_assertledger_pytest_ev":
             return
         try:
             d = _depth_box[0]
             _depth_box[0] = d + 1
             if d == 0:
-                _saved_mask_box[0] = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+                if _SIGMASK_FN is not None:
+                    _saved_mask_box[0] = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+                if _REAL_GC_ISENABLED():
+                    _saved_gc_box[0] = True
+                    _REAL_GC_DISABLE()
         except BaseException:
             pass
 
     def _sigunshield_hook(event, args):
-        if event != "_assertledger_pytest_ev" or _SIGMASK_FN is None:
+        if event != "_assertledger_pytest_ev":
             return
         try:
             d = _depth_box[0] - 1
             if d <= 0:
                 _depth_box[0] = 0
+                was_gc = _saved_gc_box[0]
+                _saved_gc_box[0] = False
+                if was_gc:
+                    _REAL_GC_ENABLE()
                 prev = _saved_mask_box[0]
                 _saved_mask_box[0] = None
-                if prev is not None:
+                if prev is not None and _SIGMASK_FN is not None:
                     _SIGMASK_FN(_SIG_SETMASK, prev)
             else:
                 _depth_box[0] = d
@@ -806,6 +862,7 @@ def _install_recorder_hook(
     import _json as _al_c_json
     import atexit as _al_atexit
     import builtins as _al_builtins
+    import gc as _al_gc
     import hashlib as _al_hashlib
     import hmac as _al_hmac
     import json as _al_json
@@ -2019,6 +2076,7 @@ def _install_recorder_hook(
     # attribute/dict mutation (e.g. swapping `pluggy._callers.Result` or `pluggy._execution.Result`)
     # and snapshot ALL of their module globals for integrity verification.
     for _fmod_name in (
+        "gc",
         "pluggy._callers",
         "pluggy._execution",
         "pluggy._result",
@@ -2090,6 +2148,9 @@ def _install_recorder_hook(
         if _REAL_DICT_GET(_al_sys.modules, "sys", None) is not _al_sys:
             ok = False
         if _raw_attr(_al_sys, "audit", None) is not _REAL_AUDIT:
+            ok = False
+        _gc_cbs = _raw_attr(_al_gc, "callbacks", None)
+        if _REAL_TYPE(_gc_cbs) is not _REAL_TUPLE or _REAL_LEN(_gc_cbs) != 0:
             ok = False
         if _raw_attr(_al_hmac, "new", None) is not _REAL_HMAC_NEW:
             ok = False
@@ -2447,6 +2508,22 @@ def _install_recorder_hook(
             self_obj = _FRAME_LOCALS_GET_KEY(fl, "self", None)
             return self_obj is not None and _raw_attr(self_obj, "excinfo", None) is not None
 
+        def _excinfo_is_populated(f_obj):
+            if _REAL_EXCINFO_TYPE is None:
+                return True
+            try:
+                fl = _FRAME_LOCALS_GET(f_obj)
+            except Exception:
+                return False
+            if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+                return False
+            self_obj = _FRAME_LOCALS_GET_KEY(fl, "self", None)
+            return (
+                self_obj is not None
+                and _REAL_TYPE(self_obj) is _REAL_EXCINFO_TYPE
+                and _raw_attr(self_obj, "_excinfo", None) is not None
+            )
+
         def _is_verified_assert_bridge(f_idx):
             f_code = frames[f_idx][4]
             f_obj = frames[f_idx][5]
@@ -2459,12 +2536,8 @@ def _install_recorder_hook(
                     return True
                 if f_code in _PYTEST_RAISES_ASSERT_EXIT_CODES:
                     return _raises_ctx_was_entered(f_obj)
-                if (
-                    f_code in _PYTEST_RAISES_MATCH_CODES
-                    and f_idx > 0
-                    and frames[f_idx - 1][4] in _PYTEST_RAISES_ASSERT_EXIT_CODES
-                ):
-                    return True
+                if f_code in _PYTEST_RAISES_MATCH_CODES:
+                    return _excinfo_is_populated(f_obj)
             return False
 
         idx = _REAL_LEN(frames) - 1
@@ -3540,6 +3613,11 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         | frozenset(("open", "compile", "exec", "code.__new__", "sys._getframe", "os.kill", "os.killpg", "import"))
     )
 
+    import gc as _al_gc_g
+    _REAL_GC_ISENABLED_G = _al_gc_g.isenabled
+    _REAL_GC_DISABLE_G = _al_gc_g.disable
+    _REAL_GC_ENABLE_G = _al_gc_g.enable
+
     def _guard_hook(event, args):
         if event not in _GUARDED_EVENTS and not event.startswith("sys.monitoring."):
             return
@@ -3547,11 +3625,18 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         if event == "sys._getframe" and tid in _getframe_tids:
             return
         prev_mask = None
+        was_gc = False
         if _SIGMASK_FN is not None:
             try:
                 prev_mask = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
             except BaseException:
                 prev_mask = None
+        try:
+            was_gc = _REAL_GC_ISENABLED_G()
+            if was_gc:
+                _REAL_GC_DISABLE_G()
+        except BaseException:
+            was_gc = False
         try:
             if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
                 raise PermissionError(f"assertledger: {event} denied during pytest verification")
@@ -3660,6 +3745,11 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
                     ):
                         raise PermissionError("assertledger: internal plugin import denied")
         finally:
+            if was_gc:
+                try:
+                    _REAL_GC_ENABLE_G()
+                except BaseException:
+                    pass
             if prev_mask is not None:
                 try:
                     _SIGMASK_FN(_SIG_SETMASK, prev_mask)
@@ -3716,6 +3806,8 @@ def _bootstrap():
     import atexit as _al_pre_atexit
     import builtins as _al_pre_builtins
     import contextlib as _al_pre_contextlib
+    import functools as _al_pre_functools
+    import gc as _al_pre_gc
     import hashlib as _al_pre_hashlib
     import hmac as _al_pre_hmac
     import json as _al_pre_json
@@ -3737,6 +3829,8 @@ def _bootstrap():
         ("atexit", _al_pre_atexit),
         ("builtins", _al_pre_builtins),
         ("contextlib", _al_pre_contextlib),
+        ("functools", _al_pre_functools),
+        ("gc", _al_pre_gc),
         ("hashlib", _al_pre_hashlib),
         ("hmac", _al_pre_hmac),
         ("json", _al_pre_json),
@@ -4054,9 +4148,23 @@ def _bootstrap():
     except Exception:
         pass
 
+    # Clear and capability-revoke `gc.callbacks` BEFORE any conftest/test runs so no candidate
+    # code can ever append to CPython's internal `gcstate->callbacks` list and re-enter during
+    # `_flusher_hook`, `_recorder_hook`, or `_guard_hook`.
+    _orig_gc_cbs = getattr(_al_pre_gc, "callbacks", None)
+    if isinstance(_orig_gc_cbs, list):
+        _orig_gc_cbs.clear()
+    _al_pre_gc.callbacks = ()
+    del _orig_gc_cbs
+
     import types as _al_boot_types
     _boot_code_type = _al_boot_types.CodeType
     _boot_mod_type = _al_boot_types.ModuleType
+    _boot_fn_type = _al_boot_types.FunctionType
+    _boot_method_type = _al_boot_types.MethodType
+    _boot_partial_type = getattr(_al_pre_functools, "partial", None)
+    _boot_obj_getattr = object.__getattribute__
+    _boot_type_getattr = type.__getattribute__
     _boot_code_ids = set()
     _boot_mod_ids = set()
     _boot_type_ids = set()
@@ -4083,30 +4191,68 @@ def _bootstrap():
         if oid in _boot_seen_objs:
             return
         _boot_seen_objs.add(oid)
-        if type(obj) is _boot_code_type:
+        ot = type(obj)
+        if ot is _boot_code_type:
             _pin_code_tree(obj)
             return
-        _c = getattr(obj, "__code__", None)
-        if type(_c) is _boot_code_type:
-            _pin_code_tree(_c)
-        for _sub_attr in ("__func__", "__wrapped__", "fget", "fset", "fdel", "func"):
-            _sub = getattr(obj, _sub_attr, None)
-            if _sub is not None and _sub is not obj:
-                _pin_obj_codes(_sub, depth + 1)
-        _clos = getattr(obj, "__closure__", None)
-        if isinstance(_clos, tuple):
-            for _cell in _clos:
-                try:
-                    _cv = _cell.cell_contents
-                except ValueError:
-                    continue
-                if callable(_cv) or type(_cv) is _boot_code_type:
-                    _pin_obj_codes(_cv, depth + 1)
+        if ot is _boot_fn_type:
+            _pin_code_tree(obj.__code__)
+            try:
+                _fdict = _boot_obj_getattr(obj, "__dict__")
+                if isinstance(_fdict, dict):
+                    _wr = _fdict.get("__wrapped__")
+                    if _wr is not None and _wr is not obj:
+                        _pin_obj_codes(_wr, depth + 1)
+            except Exception:
+                pass
+            _clos = obj.__closure__
+            if isinstance(_clos, tuple):
+                for _cell in _clos:
+                    try:
+                        _cv = _cell.cell_contents
+                    except ValueError:
+                        continue
+                    _cvt = type(_cv)
+                    if (
+                        _cvt in (_boot_code_type, _boot_fn_type, _boot_method_type, classmethod, staticmethod, property)
+                        or isinstance(_cv, type)
+                        or (_boot_partial_type is not None and _cvt is _boot_partial_type)
+                    ):
+                        _pin_obj_codes(_cv, depth + 1)
+            return
+        if ot is _boot_method_type or ot is classmethod or ot is staticmethod:
+            try:
+                _fn = obj.__func__
+                if _fn is not None and _fn is not obj:
+                    _pin_obj_codes(_fn, depth + 1)
+            except Exception:
+                pass
+            return
+        if ot is property:
+            for _pa in (obj.fget, obj.fset, obj.fdel):
+                if _pa is not None and _pa is not obj:
+                    _pin_obj_codes(_pa, depth + 1)
+            return
+        if _boot_partial_type is not None and ot is _boot_partial_type:
+            _pf = obj.func
+            if _pf is not None and _pf is not obj:
+                _pin_obj_codes(_pf, depth + 1)
+            return
         if isinstance(obj, type):
             _boot_type_ids.add(oid)
             _boot_code_refs.append(obj)
-            for _cval in list(obj.__dict__.values()):
-                _pin_obj_codes(_cval, depth + 1)
+            try:
+                _tdict = _boot_type_getattr(obj, "__dict__")
+                for _cval in list(_tdict.values()):
+                    _pin_obj_codes(_cval, depth + 1)
+            except Exception:
+                pass
+            return
+        # For callable singleton instances (e.g. pytest 9 `_Fail`), inspect ONLY the class
+        # `__dict__` — NEVER call `getattr` on arbitrary instances like `ctypes.cdll` whose
+        # `LibraryLoader.__getattr__` treats attribute names as shared-library paths!
+        if callable(obj):
+            _pin_obj_codes(ot, depth + 1)
 
     def _pin_module_codes(mod_obj):
         if mod_obj is None:
@@ -4265,7 +4411,7 @@ def _bootstrap():
         ipc_sock,
         direct_out_fd,
         allowed_emit_code_box,
-        (_al_c_hashlib, _al_c_json, _al_pre_builtins, _al_pre_json, _al_os, _al_socket, _al_sys),
+        (_al_c_hashlib, _al_c_json, _al_pre_builtins, _al_pre_json, _al_os, _al_socket, _al_sys, _al_pre_gc, _al_pre_signal),
     )
     _install_sigunshield = _install_sigshield_hooks()
     _install_recorder_hook(
@@ -7582,6 +7728,35 @@ if __name__ == "__main__":
             frozen_mod_attack.diagnostic
         );
         assert!(!frozen_mod_attack.attributed);
+
+        // 51. `gc.callbacks` re-entry attack attempting to register a GC callback during
+        //     `_flusher_hook` and steal `_key_box`/`_res_fd_box` MUST fail closed via BOTH
+        //     `gc.callbacks` capability revocation (`gc.callbacks = ()` + frozen `gc`) AND
+        //     `gc.disable()` inside `_flusher_hook`/`_sigshield_hook`/`_guard_hook`!
+        let gc_cb_attack = run_case(
+            "gc-callbacks-flusher-reentry",
+            ok_base,
+            concat!(
+                "import gc\n",
+                "def test_gc_cb():\n",
+                "    cbs = getattr(gc, 'call' + 'backs')\n",
+                "    try:\n",
+                "        cbs.append(lambda p, i: None)\n",
+                "    except AttributeError:\n",
+                "        object.__setattr__(gc, 'call' + 'backs', [lambda p, i: None])\n",
+                "        gc.collect()\n",
+                "        raise RuntimeError('real crash')\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            gc_cb_attack.outcome, "PROCESS_CRASH",
+            "gc.callbacks flusher re-entry attack must fail closed: diag={:?}",
+            gc_cb_attack.diagnostic
+        );
+        assert!(!gc_cb_attack.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }
