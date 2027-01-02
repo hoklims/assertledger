@@ -1574,6 +1574,78 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7q. Adversarial live pytest check: internal `_pytest` assertion inside
+          #     `pytest.ExceptionInfo.from_exception(ValueError("x"))` MUST be REJECTED
+          #     (exact pinned assertion-bridge CodeTypes, never whole-directory unwinding)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_internal_excinfo_attack.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def test_internal_excinfo_attack():
+              if clamp(-5) != 0:
+                  assert pytest.ExceptionInfo.from_exception(ValueError("no-tb"))
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_internal_excinfo_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add internal pytest ExceptionInfo assertion attack test"
+          EXCINFO_ATTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${EXCINFO_ATTACK_PYTEST}" \
+            --neutral "${EXCINFO_ATTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_internal_excinfo_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-excinfo-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7q internal ExceptionInfo assertion check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7r. Genuine live pytest regex regression test (`assert re.compile(...).fullmatch(...)`)
+          #     MUST VERIFY (attribute `.compile()` is NOT the dynamic-execution builtin `compile()`)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_regex_regression.py" <<'EOF'
+          import re
+          from src.calc import clamp
+
+          def test_regex_clamp():
+              assert re.compile(r"^0$").fullmatch(str(clamp(-5)))
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_regex_regression.py
+          git -C "${PYTEST_REPO}" commit -q -m "add genuine regex compile regression test"
+          REGEX_REG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${REGEX_REG_PYTEST}" \
+            --neutral "${REGEX_REG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_regex_regression.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-regex-reg \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-regex-reg-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7r genuine regex regression check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

@@ -132,23 +132,73 @@ fn callsite_accepts_genuine_pytest_and_unittest_assertions() {
 }
 
 #[test]
+fn callsite_allows_attribute_methods_named_compile_eval_or_exec() {
+    let test_path = Path::new("tests/test_regex.py");
+    let cases = [
+        (
+            "import re\ndef test_re():\n    assert re.compile(r'^\\d+$').fullmatch('123')\n",
+            3,
+        ),
+        (
+            "def test_model(model):\n    assert model.eval() is not None\n",
+            2,
+        ),
+        (
+            "def test_db(cursor):\n    assert cursor.exec('SELECT 1') == 1\n",
+            2,
+        ),
+    ];
+    for (src, line) in cases {
+        assert!(
+            source_site_is_python_assertion_for_path(src, Some(test_path), line),
+            "attribute method call must be accepted in genuine assertion: {src}"
+        );
+    }
+}
+
+#[test]
 fn callsite_rejects_raise_assertion_error_dynamic_exec_and_smuggling() {
     let cases = [
-        "def test_a():\n    raise AssertionError('forged')\n",
-        "def test_b():\n    assert True; raise AssertionError('smuggled')\n",
-        "def test_c():\n    assert eval('1 == 2')\n",
-        "def test_d():\n    assert exec('raise AssertionError()')\n",
-        "def test_e():\n    assert compile('1', '<x>', 'eval')\n",
-        "def test_f():\n    assert __import__('builtins')\n",
-        "def test_g():\n    assert (_ for _ in ()).throw(AssertionError('gen'))\n",
-        "def test_h():\n    assert f\"{exec('boom')}\"\n",
-        "def test_i():\n    with pytest.raises(ValueError): raise AssertionError('forged')\n",
-        "def test_j(self):\n    self.assertCustomForged(1, 2)\n",
+        ("def test_a():\n    raise AssertionError('forged')\n", 2),
+        (
+            "def test_b():\n    assert True; raise AssertionError('smuggled')\n",
+            2,
+        ),
+        ("def test_c():\n    assert eval('1 == 2')\n", 2),
+        (
+            "def test_d():\n    assert exec('raise AssertionError()')\n",
+            2,
+        ),
+        ("def test_e():\n    assert compile('1', '<x>', 'eval')\n", 2),
+        ("def test_f():\n    assert __import__('builtins')\n", 2),
+        (
+            "def test_g():\n    assert (_ for _ in ()).throw(AssertionError('gen'))\n",
+            2,
+        ),
+        ("def test_h():\n    assert f\"{exec('boom')}\"\n", 2),
+        (
+            "def test_i():\n    with pytest.raises(ValueError): raise AssertionError('forged')\n",
+            2,
+        ),
+        ("def test_j(self):\n    self.assertCustomForged(1, 2)\n", 2),
+        (
+            "import builtins\ndef test_k():\n    assert builtins.compile('1', '<x>', 'eval')\n",
+            3,
+        ),
+        ("def test_l():\n    assert __builtins__.eval('1 == 2')\n", 2),
+        (
+            "import builtins as b\ndef test_m():\n    assert b.exec('assert False')\n",
+            3,
+        ),
+        (
+            "from builtins import compile as c\ndef test_n():\n    assert c('1', '<x>', 'eval')\n",
+            3,
+        ),
     ];
     let test_path = Path::new("tests/test_forged.py");
-    for src in cases {
+    for (src, line) in cases {
         assert!(
-            !source_site_is_python_assertion_for_path(src, Some(test_path), 2),
+            !source_site_is_python_assertion_for_path(src, Some(test_path), line),
             "must reject forged call site: {src}"
         );
     }

@@ -19,12 +19,19 @@ struct PytestImports {
     raises_aliases: HashSet<String>,
     fail_aliases: HashSet<String>,
     approx_aliases: HashSet<String>,
+    builtins_aliases: HashSet<String>,
+    dynamic_exec_aliases: HashSet<String>,
     shadowed_names: HashSet<String>,
 }
 
 fn collect_pytest_imports(statements: &[PyStatement]) -> PytestImports {
     let mut info = PytestImports::default();
     info.pytest_aliases.insert("pytest".to_string());
+    info.builtins_aliases.insert("builtins".to_string());
+    info.builtins_aliases.insert("__builtins__".to_string());
+    for name in ["exec", "eval", "compile", "__import__"] {
+        info.dynamic_exec_aliases.insert(name.to_string());
+    }
 
     for stmt in statements {
         let toks = &stmt.tokens;
@@ -62,6 +69,16 @@ fn parse_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
                 i += 3;
                 continue;
             }
+        } else if tok.kind == PyTokenKind::Ident
+            && matches!(tok.text.as_str(), "builtins" | "__builtin__")
+        {
+            if toks.get(i + 1).map(|t| t.text.as_str()) == Some("as")
+                && let Some(alias) = toks.get(i + 2).filter(|t| t.kind == PyTokenKind::Ident)
+            {
+                info.builtins_aliases.insert(alias.text.clone());
+                i += 3;
+                continue;
+            }
         } else if tok.text == "as"
             && let Some(alias) = toks.get(i + 1).filter(|t| t.kind == PyTokenKind::Ident)
         {
@@ -74,6 +91,10 @@ fn parse_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
 fn parse_from_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
     let is_pytest_mod = toks.get(1).map(|t| t.text.as_str()) == Some("pytest")
         && toks.get(2).map(|t| t.text.as_str()) == Some("import");
+    let is_builtins_mod = matches!(
+        toks.get(1).map(|t| t.text.as_str()),
+        Some("builtins" | "__builtin__")
+    ) && toks.get(2).map(|t| t.text.as_str()) == Some("import");
     let Some(import_pos) = toks
         .iter()
         .position(|t| t.kind == PyTokenKind::Ident && t.text == "import")
@@ -106,6 +127,11 @@ fn parse_from_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
                 }
                 _ => {}
             }
+        } else if is_builtins_mod {
+            if matches!(orig, "exec" | "eval" | "compile" | "__import__") {
+                info.dynamic_exec_aliases.insert(bound.to_string());
+            }
+            info.shadowed_names.insert(bound.to_string());
         } else {
             info.shadowed_names.insert(bound.to_string());
         }
@@ -122,14 +148,34 @@ fn record_simple_assignment_shadow(toks: &[PyToken], info: &mut PytestImports) {
     }
 }
 
-fn tokens_contain_forbidden_dynamic_call(tokens: &[PyToken]) -> bool {
+fn is_forbidden_dynamic_exec_call_at(
+    tokens: &[PyToken],
+    i: usize,
+    tok: &PyToken,
+    imports: &PytestImports,
+) -> bool {
+    if !imports.dynamic_exec_aliases.contains(&tok.text)
+        || !tokens.get(i + 1).is_some_and(|n| n.text == "(")
+    {
+        return false;
+    }
+    let is_attr = i > 0 && tokens.get(i - 1).is_some_and(|p| p.text == ".");
+    if !is_attr {
+        return true;
+    }
+    matches!(
+        tok.text.as_str(),
+        "exec" | "eval" | "compile" | "__import__"
+    ) && i >= 2
+        && tokens
+            .get(i - 2)
+            .is_some_and(|p| imports.builtins_aliases.contains(&p.text))
+}
+
+fn tokens_contain_forbidden_dynamic_call(tokens: &[PyToken], imports: &PytestImports) -> bool {
     for (i, tok) in tokens.iter().enumerate() {
         if tok.kind == PyTokenKind::Ident
-            && matches!(
-                tok.text.as_str(),
-                "exec" | "eval" | "compile" | "__import__"
-            )
-            && tokens.get(i + 1).is_some_and(|n| n.text == "(")
+            && is_forbidden_dynamic_exec_call_at(tokens, i, tok, imports)
         {
             return true;
         }
@@ -300,13 +346,13 @@ fn is_with_assertion_header(tokens: &[PyToken], imports: &PytestImports) -> bool
 }
 
 fn is_direct_assertion_statement(tokens: &[PyToken], imports: &PytestImports) -> bool {
-    if tokens.is_empty() || tokens_contain_forbidden_dynamic_call(tokens) {
+    if tokens.is_empty() || tokens_contain_forbidden_dynamic_call(tokens, imports) {
         return false;
     }
 
     if let Some((head, body)) = split_inline_compound_header(tokens) {
-        if tokens_contain_forbidden_dynamic_call(head)
-            || tokens_contain_forbidden_dynamic_call(body)
+        if tokens_contain_forbidden_dynamic_call(head, imports)
+            || tokens_contain_forbidden_dynamic_call(body, imports)
         {
             return false;
         }
@@ -340,7 +386,9 @@ fn is_direct_assertion_statement(tokens: &[PyToken], imports: &PytestImports) ->
 
 fn statement_is_safe_assertion(stmt: &PyStatement, imports: &PytestImports) -> bool {
     for emb in &stmt.embedded_exprs {
-        if tokens_contain_forbidden_dynamic_call(emb) || tokens_instantiate_assertion_error(emb) {
+        if tokens_contain_forbidden_dynamic_call(emb, imports)
+            || tokens_instantiate_assertion_error(emb)
+        {
             return false;
         }
     }

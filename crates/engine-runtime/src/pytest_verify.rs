@@ -792,7 +792,6 @@ def _install_recorder_hook(
     hook_codes,
     workspace_root,
     plugin_file,
-    trusted_assert_dirs,
     trusted_framework_dirs,
     trusted_bootstrap_code_ids,
     trusted_bootstrap_mod_ids,
@@ -1199,6 +1198,106 @@ def _install_recorder_hook(
     _TRUSTED_LOADED_WS_CODE_IDS = set()
     _PINNED_WS_CODES = []
 
+    # Exact pinned assertion-bridge CodeTypes (NEVER whole directories). Unwinding past
+    # framework frames during traceback attribution is restricted exclusively to these exact
+    # bridge methods so internal framework assertions (e.g. `pytest.ExceptionInfo.from_exception`)
+    # can NEVER be misattributed to an outer candidate `assert` line.
+    _pytest_fail_bridge = set()
+    _pytest_raises_exit = set()
+    _pytest_raises_assert_exit = set()
+    _pytest_raises_match = set()
+    _unittest_assert_bridge = set()
+
+    def _add_callable_code(target_set, obj):
+        if obj is None:
+            return
+        _add_fn_code(target_set, obj)
+        _call_attr = getattr(_REAL_TYPE(obj), "__call__", None)
+        if _call_attr is not None:
+            _add_fn_code(target_set, _call_attr)
+
+    try:
+        import _pytest.outcomes as _al_po_br
+        _add_callable_code(_pytest_fail_bridge, getattr(_al_po_br, "fail", None))
+    except Exception:
+        pass
+    try:
+        import _pytest.python_api as _al_pa_br
+        _add_fn_code(_pytest_fail_bridge, getattr(_al_pa_br, "raises", None))
+        _rc_cls = getattr(_al_pa_br, "RaisesContext", None)
+        if _rc_cls is not None:
+            _rc_exit = getattr(_rc_cls, "__exit__", None)
+            _add_fn_code(_pytest_raises_exit, _rc_exit)
+            _add_fn_code(_pytest_raises_assert_exit, _rc_exit)
+    except Exception:
+        pass
+    try:
+        import _pytest.raises as _al_pr_br
+        _add_fn_code(_pytest_fail_bridge, getattr(_al_pr_br, "raises", None))
+        _re_cls = getattr(_al_pr_br, "RaisesExc", None)
+        if _re_cls is not None:
+            _re_exit = getattr(_re_cls, "__exit__", None)
+            _add_fn_code(_pytest_raises_exit, _re_exit)
+            _add_fn_code(_pytest_raises_assert_exit, _re_exit)
+        _rg_cls = getattr(_al_pr_br, "RaisesGroup", None)
+        if _rg_cls is not None:
+            _add_fn_code(_pytest_raises_exit, getattr(_rg_cls, "__exit__", None))
+    except Exception:
+        pass
+    if _REAL_EXCINFO_TYPE is not None:
+        _add_fn_code(_pytest_raises_match, getattr(_REAL_EXCINFO_TYPE, "match", None))
+    # Offline mock-pytest fallback ONLY when real `_pytest.runner.CallInfo` is absent.
+    if _REAL_CALLINFO_TYPE is None and _al_pytest_mod is not None:
+        _add_callable_code(_pytest_fail_bridge, getattr(_al_pytest_mod, "fail", None))
+        _add_fn_code(_pytest_fail_bridge, getattr(_al_pytest_mod, "raises", None))
+        for _mrc_name in ("_RaisesContext", "RaisesContext"):
+            _mrc_cls = getattr(_al_pytest_mod, _mrc_name, None)
+            if _mrc_cls is not None:
+                _mrc_exit = getattr(_mrc_cls, "__exit__", None)
+                _add_fn_code(_pytest_raises_exit, _mrc_exit)
+                _add_fn_code(_pytest_raises_assert_exit, _mrc_exit)
+
+    if _REAL_UNITTEST_CASE_TYPE is not None:
+        for _ut_mname, _ut_mobj in list(_REAL_TYPE_GETATTR(_REAL_UNITTEST_CASE_TYPE, "__dict__").items()):
+            if _REAL_TYPE(_ut_mname) is _REAL_STR and (
+                _ut_mname == "fail"
+                or _ut_mname == "_baseAssertEqual"
+                or _ut_mname.startswith("assert")
+                or _ut_mname.startswith("fail")
+            ):
+                _add_fn_code(_unittest_assert_bridge, _ut_mobj)
+    if _ut_case_mod is not None:
+        for _ctx_name, _ctx_methods in (
+            ("_BaseTestCaseContext", ("_raiseFailure",)),
+            ("_AssertRaisesBaseContext", ("handle",)),
+            ("_AssertRaisesContext", ("__exit__",)),
+            ("_AssertWarnsContext", ("__exit__",)),
+        ):
+            _ctx_cls = getattr(_ut_case_mod, _ctx_name, None)
+            if _ctx_cls is not None:
+                for _cm in _ctx_methods:
+                    _add_fn_code(_unittest_assert_bridge, getattr(_ctx_cls, _cm, None))
+    try:
+        import unittest._log as _al_ut_log
+        _al_log_ctx = getattr(_al_ut_log, "_AssertLogsContext", None)
+        if _al_log_ctx is not None:
+            _add_fn_code(_unittest_assert_bridge, getattr(_al_log_ctx, "__exit__", None))
+    except Exception:
+        pass
+
+    _PYTEST_FAIL_BRIDGE_CODES = frozenset(_pytest_fail_bridge)
+    _PYTEST_RAISES_EXIT_CODES = frozenset(_pytest_raises_exit)
+    _PYTEST_RAISES_ASSERT_EXIT_CODES = frozenset(_pytest_raises_assert_exit)
+    _PYTEST_RAISES_MATCH_CODES = frozenset(_pytest_raises_match)
+    _UNITTEST_ASSERT_BRIDGE_CODES = frozenset(_unittest_assert_bridge)
+    _PINNED_BRIDGE_CODES = _REAL_TUPLE(
+        _pytest_fail_bridge
+        | _pytest_raises_exit
+        | _pytest_raises_assert_exit
+        | _pytest_raises_match
+        | _unittest_assert_bridge
+    )
+
     def _is_trusted_ws_exec_loader(ccode):
         cfn = _CODE_FILENAME_GET(ccode)
         if _REAL_TYPE(cfn) is _REAL_STR and cfn.startswith("<frozen importlib._bootstrap"):
@@ -1539,16 +1638,6 @@ def _install_recorder_hook(
                     return mf
         return None
 
-    def _is_trusted_assert_framework_file(real_file):
-        if not real_file or _is_within_workspace(real_file):
-            return False
-        norm_f = _REAL_OS_PATH_NORMCASE(real_file)
-        for td in trusted_assert_dirs:
-            norm_d = _REAL_OS_PATH_NORMCASE(td).rstrip("/\\")
-            if norm_f.startswith(norm_d + _OS_SEP) or norm_f.startswith(norm_d + "/"):
-                return True
-        return False
-
     def _caller_hookimpls_list(caller):
         impls = _raw_attr(caller, "_hookimpls", None)
         if _REAL_TYPE(impls) is _REAL_LIST:
@@ -1774,6 +1863,21 @@ def _install_recorder_hook(
         "_pytest.outcomes",
         ("fail", "skip", "xfail", "exit", "Failed", "Skipped", "XFailed", "Exit"),
         [],
+    )
+    _snap_module(
+        "_pytest.raises",
+        ("raises", "RaisesExc", "RaisesGroup"),
+        [("RaisesExc", ("__enter__", "__exit__")), ("RaisesGroup", ("__enter__", "__exit__"))],
+    )
+    _snap_module(
+        "_pytest.python_api",
+        ("raises", "RaisesContext"),
+        [("RaisesContext", ("__enter__", "__exit__"))],
+    )
+    _snap_module(
+        "unittest._log",
+        ("_AssertLogsContext",),
+        [("_AssertLogsContext", ("__exit__",))],
     )
     _snap_module(
         "pluggy._callers",
@@ -2102,10 +2206,9 @@ def _install_recorder_hook(
                 except Exception:
                     real_file = filename
                 is_ws = _is_within_workspace(real_file)
-                is_fw = _is_trusted_assert_framework_file(real_file)
-                frames.append((real_file, lineno, is_ws, is_fw, is_raise_op, code))
+                frames.append((real_file, lineno, is_ws, is_raise_op, code, frame))
             else:
-                frames.append(("", lineno, False, False, is_raise_op, code))
+                frames.append(("", lineno, False, is_raise_op, code, frame))
             innermost_tb = cur
             innermost_frame = frame
             innermost_lasti = lasti
@@ -2128,13 +2231,13 @@ def _install_recorder_hook(
         # The innermost Python frame MUST execute `RAISE_VARARGS` bytecode (rejects C-backed
         # staged-exception rethrows such as `assert asyncio_future.result()` where `tb_lasti`
         # points to `CALL` rather than `assert`'s `RAISE_VARARGS`).
-        if not frames[-1][4]:
+        if not frames[-1][3]:
             return (None, "call", False)
         # Reject any non-innermost frame executing `RAISE_VARARGS` outside trusted runner
         # rethrow bridges (e.g. `concurrent.futures.Future.__get_result()` re-raising a
         # previously caught assertion with a retained traceback).
         for _fi in range(_REAL_LEN(frames) - 1):
-            if frames[_fi][4] and frames[_fi][5] not in _TRUSTED_RUNNER_UNWIND_CODES:
+            if frames[_fi][3] and frames[_fi][4] not in _TRUSTED_RUNNER_UNWIND_CODES:
                 return (None, "call", False)
         # The innermost raising frame MUST NOT have exited normally (e.g. via RETURN_VALUE
         # after catching an earlier `assert False`). Its f_lasti must match tb_lasti or end
@@ -2169,14 +2272,46 @@ def _install_recorder_hook(
             if not subtest_verified and rec[4]:
                 return (None, "call", False)
 
+        def _raises_ctx_was_entered(f_obj):
+            if _REAL_EXCINFO_TYPE is None:
+                return True
+            try:
+                fl = _FRAME_LOCALS_GET(f_obj)
+            except Exception:
+                return False
+            if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+                return False
+            self_obj = _FRAME_LOCALS_GET_KEY(fl, "self", None)
+            return self_obj is not None and _raw_attr(self_obj, "excinfo", None) is not None
+
+        def _is_verified_assert_bridge(f_idx):
+            f_code = frames[f_idx][4]
+            f_obj = frames[f_idx][5]
+            if is_real_failed:
+                if f_code in _PYTEST_RAISES_EXIT_CODES:
+                    return _raises_ctx_was_entered(f_obj)
+                return f_code in _PYTEST_FAIL_BRIDGE_CODES
+            if is_real_assert:
+                if is_unittest_item and f_code in _UNITTEST_ASSERT_BRIDGE_CODES:
+                    return True
+                if f_code in _PYTEST_RAISES_ASSERT_EXIT_CODES:
+                    return _raises_ctx_was_entered(f_obj)
+                if (
+                    f_code in _PYTEST_RAISES_MATCH_CODES
+                    and f_idx > 0
+                    and frames[f_idx - 1][4] in _PYTEST_RAISES_ASSERT_EXIT_CODES
+                ):
+                    return True
+            return False
+
         idx = _REAL_LEN(frames) - 1
-        while idx >= 0 and frames[idx][3]:
+        while idx >= 0 and _is_verified_assert_bridge(idx):
             idx -= 1
         if idx < 0:
             return (None, "call", False)
         if is_real_failed and idx == _REAL_LEN(frames) - 1:
             return (None, "call", False)
-        real_file, line_int, is_ws, _is_fw, _is_raise, frame_code = frames[idx]
+        real_file, line_int, is_ws, _is_raise, frame_code, _frame_obj = frames[idx]
         if is_ws and line_int > 0:
             if _REAL_ID(frame_code) not in _TRUSTED_LOADED_WS_CODE_IDS:
                 return (None, "call", False)
@@ -3474,20 +3609,7 @@ def _bootstrap():
         except Exception:
             _al_ctypes = None
 
-    trusted_dirs = []
     trusted_framework_dirs = []
-
-    def _add_trusted(mod_obj):
-        mf = getattr(mod_obj, "__file__", None)
-        if isinstance(mf, str) and mf:
-            try:
-                d = _al_os.path.dirname(_al_os.path.realpath(mf))
-                if d and d not in trusted_dirs:
-                    trusted_dirs.append(d)
-                if d and d not in trusted_framework_dirs:
-                    trusted_framework_dirs.append(d)
-            except Exception:
-                pass
 
     def _add_framework_dir(path_val):
         if isinstance(path_val, str) and path_val:
@@ -3508,11 +3630,11 @@ def _bootstrap():
         _add_framework_dir(_al_pre_sysconfig.get_path("stdlib"))
     except Exception:
         pass
-    _add_trusted(_al_unittest)
+    _add_framework_mod(_al_unittest)
     try:
         import _pytest.outcomes as _po
         _assert_not_ws_mod(_po, "_pytest.outcomes")
-        _add_trusted(_po)
+        _add_framework_mod(_po)
     except RuntimeError:
         raise
     except Exception:
@@ -3529,7 +3651,7 @@ def _bootstrap():
     try:
         import pytest as _pm
         _assert_not_ws_mod(_pm, "pytest")
-        _add_trusted(_pm)
+        _add_framework_mod(_pm)
         _hookimpl = getattr(_pm, "hookimpl", None)
         if _hookimpl is not None:
             _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_call)
@@ -3705,6 +3827,8 @@ def _bootstrap():
         "_pytest.runner",
         "_pytest.main",
         "_pytest.python",
+        "_pytest.python_api",
+        "_pytest.raises",
         "_pytest.reports",
         "_pytest.outcomes",
         "_pytest.unittest",
@@ -3746,6 +3870,7 @@ def _bootstrap():
         "pluggy._result",
         "unittest.case",
         "unittest.async_case",
+        "unittest._log",
         "contextlib",
         "runpy",
         "pytest.__main__",
@@ -3862,16 +3987,103 @@ def _bootstrap():
         _mf = getattr(_m_obj, "__file__", None)
         if _boot_is_trusted_mod_file(_mf):
             _pin_module_codes(_m_obj)
+
+    _boot_scripts_dirs = []
+    for _sd_cand in (
+        _al_os.path.dirname(_al_sys.executable) if getattr(_al_sys, "executable", None) else "",
+        _al_pre_sysconfig.get_path("scripts") if hasattr(_al_pre_sysconfig, "get_path") else "",
+    ):
+        if isinstance(_sd_cand, str) and _sd_cand:
+            try:
+                _sd_real = _al_os.path.normcase(_al_os.path.realpath(_sd_cand)).rstrip("/\\")
+                if _sd_real and _sd_real not in _boot_scripts_dirs:
+                    _boot_scripts_dirs.append(_sd_real)
+            except Exception:
+                pass
+    _boot_argv0_raw = _al_sys.argv[0] if getattr(_al_sys, "argv", None) else ""
+    try:
+        _boot_argv0_real = (
+            _al_os.path.normcase(_al_os.path.realpath(_boot_argv0_raw)).rstrip("/\\")
+            if isinstance(_boot_argv0_raw, str) and _boot_argv0_raw
+            else ""
+        )
+    except Exception:
+        _boot_argv0_real = ""
+
+    def _boot_stem_is_pytest(path_str):
+        base = _al_os.path.basename(path_str).lower()
+        for _sfx in ("-script.py", ".exe", ".py"):
+            if base.endswith(_sfx):
+                base = base[:-len(_sfx)]
+                break
+        if base.endswith("-script"):
+            base = base[:-len("-script")]
+        return base in ("pytest", "pytest3", "pytest-3")
+
+    def _boot_is_pytest_console_entry_file(cfn):
+        if not isinstance(cfn, str) or not cfn or cfn.startswith("<"):
+            return False
+        if _is_ws_path_entry(cfn):
+            return False
+        try:
+            real_cfn = _al_os.path.realpath(cfn)
+        except Exception:
+            return False
+        if _is_ws_path_entry(real_cfn):
+            return False
+        norm_cfn = _al_os.path.normcase(real_cfn).rstrip("/\\")
+        cand_script = norm_cfn
+        if _al_os.path.basename(norm_cfn).lower() == "__main__.py":
+            parent = _al_os.path.dirname(norm_cfn).rstrip("/\\")
+            if parent.lower().endswith(".exe"):
+                cand_script = parent
+        if not _boot_stem_is_pytest(cand_script):
+            return False
+        matches_argv0 = False
+        if _boot_argv0_real:
+            a_no_exe = _boot_argv0_real[:-4] if _boot_argv0_real.endswith(".exe") else _boot_argv0_real
+            c_no_exe = cand_script[:-4] if cand_script.endswith(".exe") else cand_script
+            if a_no_exe == c_no_exe or _boot_argv0_real == norm_cfn:
+                matches_argv0 = True
+        in_scripts_dir = False
+        cand_dir = _al_os.path.dirname(cand_script).rstrip("/\\")
+        for _sd in _boot_scripts_dirs:
+            if cand_dir == _sd:
+                in_scripts_dir = True
+                break
+        return matches_argv0 or in_scripts_dir
+
     # Pin all active trusted startup frames on the call stack (e.g. pytest/__main__.py::<module>,
-    # runpy._run_code) whose module-level CodeObject is not stored in module.__dict__.
+    # runpy._run_code, or a validated external pytest console entry point such as bin/pytest or
+    # Scripts/pytest.exe/__main__.py) whose module-level CodeObject is not in module.__dict__.
+    _boot_stack = []
     _boot_f = _al_sys._getframe(0)
     _boot_fhops = 0
     while _boot_f is not None and _boot_fhops < 128:
         _boot_fhops += 1
-        _boot_fc = _boot_f.f_code
+        _boot_stack.append(_boot_f)
+        _boot_f = _boot_f.f_back
+    for _si, _sf in enumerate(_boot_stack):
+        _boot_fc = _sf.f_code
         if _boot_is_trusted_mod_file(_boot_fc.co_filename):
             _pin_code_tree(_boot_fc)
-        _boot_f = _boot_f.f_back
+            continue
+        if (
+            _si > 0
+            and _sf.f_globals.get("__name__") == "__main__"
+            and _boot_is_pytest_console_entry_file(_boot_fc.co_filename)
+        ):
+            _callee_fn = _boot_stack[_si - 1].f_code.co_filename
+            _callee_ok = _boot_is_trusted_mod_file(_callee_fn) or _callee_fn == _boot_fc.co_filename
+            _ancestors_ok = True
+            for _ai in range(_si + 1, len(_boot_stack)):
+                _afn = _boot_stack[_ai].f_code.co_filename
+                if not (_boot_is_trusted_mod_file(_afn) or _afn == _boot_fc.co_filename):
+                    _ancestors_ok = False
+                    break
+            if _callee_ok and _ancestors_ok:
+                _boot_code_ids.add(id(_boot_fc))
+                _boot_code_refs.append(_boot_fc)
     for _hc in hook_codes:
         _pin_code_tree(_hc)
     for _dc in direct_dispatcher_codes:
@@ -3897,7 +4109,6 @@ def _bootstrap():
         hook_codes,
         workspace_root,
         plugin_file,
-        tuple(trusted_dirs),
         tuple(trusted_framework_dirs),
         frozenset(_boot_code_ids),
         frozenset(_boot_mod_ids),
@@ -5356,6 +5567,12 @@ def raises(expected_exc, *args, **kwargs):
 
 def approx(expected, rel=1e-6):
     return expected
+
+class ExceptionInfo:
+    @classmethod
+    def from_exception(cls, exc):
+        assert getattr(exc, "__traceback__", None) is not None, "A traceback is required"
+        return cls()
 
 def fixture(fn=None, **_kwargs):
     if fn is None:
@@ -6933,6 +7150,177 @@ if __name__ == "__main__":
                 res.diagnostic
             );
             assert!(res.attributed);
+        }
+
+        // 46. Genuine regex regression test using `assert re.compile(...).fullmatch(...)`
+        //     MUST attribute as ASSERTION_FAILURE (attribute method `.compile` is NOT the
+        //     dynamic-execution builtin `compile()`).
+        let regex_assert = run_case(
+            "regex-compile-genuine-assert",
+            ok_base,
+            "import re\nfrom src.calc import clamp\ndef test_regex_clamp():\n    assert re.compile(r'^0$').fullmatch(str(clamp(-5)))\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            regex_assert.outcome, "ASSERTION_FAILURE",
+            "genuine assert re.compile(...).fullmatch(...) must attribute: diag={:?}",
+            regex_assert.diagnostic
+        );
+        assert!(regex_assert.attributed);
+
+        // 47. Internal pytest helper raising its own `AssertionError` (e.g.
+        //     `assert pytest.ExceptionInfo.from_exception(ValueError('x'))`) MUST NOT unwind
+        //     past non-bridge framework frames — MUST fail closed as PROCESS_CRASH!
+        let internal_fw_assert = run_case(
+            "internal-pytest-exceptioninfo-assert",
+            ok_base,
+            "import pytest\ndef test_internal_fw_assert():\n    assert pytest.ExceptionInfo.from_exception(ValueError('no-tb'))\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            internal_fw_assert.outcome, "PROCESS_CRASH",
+            "internal pytest ExceptionInfo.from_exception AssertionError must fail closed: diag={:?}",
+            internal_fw_assert.diagnostic
+        );
+        assert!(!internal_fw_assert.attributed);
+
+        // 48. Direct `pytest` console entry point (outside `trusted_framework_dirs`, e.g.
+        //     `bin/pytest` calling `pytest.__main__.main()`) MUST be validated & pinned during
+        //     `_bootstrap()` so lifecycle hooks are NOT rejected as tampered!
+        {
+            let case_dir = root.join("direct-pytest-console-entry");
+            let ws = case_dir.join("ws");
+            let bin_dir = case_dir.join("bin");
+            let out_dir = case_dir.join("out");
+            let plug_dir = case_dir.join("plug");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&plug_dir).unwrap();
+            std::fs::write(ws.join("src/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                plug_dir.join(PYTEST_PLUGIN_ASSET_NAME),
+                ASSERTLEDGER_PYTEST_PLUGIN_SOURCE,
+            )
+            .unwrap();
+            let console_script = bin_dir.join("pytest");
+            std::fs::write(
+                &console_script,
+                format!(
+                    "#!{python}\nimport sys\nfrom pytest.__main__ import main\nif __name__ == '__main__':\n    sys.exit(main(sys.argv[1:]))\n"
+                ),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&console_script, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let key = generate_hmac_key();
+            let key_hex = hex_encode(&key);
+            let key_path = out_dir.join(PYTEST_KEY_FILE_NAME);
+            let meta_path = out_dir.join(PYTEST_META_FILE_NAME);
+            std::fs::write(&key_path, &key_hex).unwrap();
+            let mut direct_env = env.clone();
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let existing = direct_env.get("PYTHONPATH").cloned().unwrap_or_default();
+            direct_env.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{existing}", plug_dir.to_string_lossy()),
+            );
+            direct_env.insert(
+                "ASSERTLEDGER_PYTEST_KEY_FILE".to_string(),
+                key_path.to_string_lossy().into_owned(),
+            );
+            direct_env.insert(
+                "ASSERTLEDGER_PYTEST_META_FILE".to_string(),
+                meta_path.to_string_lossy().into_owned(),
+            );
+            direct_env.insert("PYTHONSAFEPATH".to_string(), "1".to_string());
+            direct_env.insert(
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_string(),
+                "1".to_string(),
+            );
+            let proc = run_process(ProcessInput {
+                executable: python.clone(),
+                args: vec![
+                    "-B".to_string(),
+                    console_script.to_string_lossy().into_owned(),
+                    "-p".to_string(),
+                    PYTEST_PLUGIN_MODULE_NAME.to_string(),
+                    "-p".to_string(),
+                    "no:cacheprovider".to_string(),
+                    "--override-ini=addopts=".to_string(),
+                    "--tb=short".to_string(),
+                    "tests/test_base.py".to_string(),
+                ],
+                cwd: ws.to_string_lossy().into_owned(),
+                environment: direct_env,
+                timeout_ms: 10_000,
+                maximum_output_bytes: 65_536,
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                proc.exit_code,
+                Some(0),
+                "direct pytest console entry script must exit 0: stderr={}",
+                proc.stderr.text
+            );
+            let meta_bytes = std::fs::read(&meta_path).unwrap();
+            let payload = verify_signed_pytest_meta_envelope(&meta_bytes, &key).unwrap();
+            assert_eq!(
+                payload.get("tampered").and_then(Value::as_bool),
+                Some(false),
+                "direct pytest console entry script must not mark tampered: {payload}"
+            );
+            assert_eq!(
+                payload.get("abortedEarly").and_then(Value::as_bool),
+                Some(false),
+                "direct pytest console entry script must not abort early: {payload}"
+            );
+            assert_eq!(
+                payload
+                    .get("executedByFile")
+                    .and_then(Value::as_object)
+                    .map(|m| m.values().filter_map(Value::as_u64).sum::<u64>()),
+                Some(1),
+                "direct pytest console entry script must record executed test: {payload}"
+            );
+            #[cfg(unix)]
+            {
+                let direct_run_dir = case_dir.join("run-unix");
+                std::fs::create_dir_all(&direct_run_dir).unwrap();
+                let console_str = console_script.to_string_lossy().into_owned();
+                let cfg = PytestVerifyConfig {
+                    executable: &console_str,
+                    base_test_files: &["tests/test_base.py".to_string()],
+                    extra_args: &[],
+                };
+                let ctx = PytestRunContext {
+                    workspace: &ws,
+                    run_dir: &direct_run_dir,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                };
+                let res = execute_pytest_observation_with_backend(&cfg, &[], false, &ctx)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.outcome, "PASS",
+                    "direct unix pytest console entry observation must PASS: diag={:?}",
+                    res.diagnostic
+                );
+            }
         }
 
         let _ = std::fs::remove_dir_all(&root);
