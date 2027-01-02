@@ -137,6 +137,49 @@ fn callsite_accepts_genuine_pytest_and_unittest_assertions() {
 }
 
 #[test]
+fn callsite_accepts_pytest_warns_and_deprecated_call() {
+    let src = concat!(
+        "import pytest\n",
+        "from pytest import warns, deprecated_call\n",
+        "\n",
+        "def test_warnings():\n",
+        "    with pytest.warns(UserWarning, match='legacy'):\n",
+        "        pass\n",
+        "    with warns(DeprecationWarning):\n",
+        "        pass\n",
+        "    pytest.warns(UserWarning, lambda: None)\n",
+        "    with pytest.deprecated_call():\n",
+        "        pass\n",
+        "    deprecated_call(lambda: None)\n",
+        "    with pytest.warns(UserWarning): raise AssertionError('forged')\n",
+    );
+    let path = Path::new("tests/test_warnings.py");
+    assert!(source_site_is_python_assertion_for_path(src, Some(path), 5));
+    assert!(source_site_is_python_assertion_for_path(src, Some(path), 7));
+    assert!(source_site_is_python_assertion_for_path(src, Some(path), 9));
+    assert!(source_site_is_python_assertion_for_path(
+        src,
+        Some(path),
+        10
+    ));
+    assert!(source_site_is_python_assertion_for_path(
+        src,
+        Some(path),
+        12
+    ));
+    assert!(!source_site_is_python_assertion_for_path(
+        src,
+        Some(path),
+        6
+    ));
+    assert!(!source_site_is_python_assertion_for_path(
+        src,
+        Some(path),
+        13
+    ));
+}
+
+#[test]
 fn python_test_filename_and_path_alignment_accepts_root_tests_and_rejects_prod_modules() {
     let src = "def test_basic():\n    assert 1 + 1 == 2\n";
     for accepted in [

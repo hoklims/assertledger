@@ -2041,6 +2041,152 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7z. Positive & adversarial live pytest.warns checks:
+          #     (a) Genuine `with pytest.warns(UserWarning):` failing because expected warning is
+          #         absent on buggy revision MUST verify (`VERIFIED` + valid replay).
+          #     (b) Crash-smuggling `with pytest.warns(UserWarning): 1 / 0` MUST fail closed
+          #         (`REJECTED` + valid replay) because `WarningsChecker.__exit__` had `exc_val != None`.
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_warns_ok.py" <<'EOF'
+          import warnings
+          import pytest
+          from src.calc import clamp
+
+          def test_warns_on_negative():
+              with pytest.warns(UserWarning, match="clamped"):
+                  if clamp(-5) == 0:
+                      warnings.warn("clamped negative value", UserWarning)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_warns_ok.py
+          git -C "${PYTEST_REPO}" commit -q -m "add pytest.warns positive regression test"
+          WARNS_OK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${WARNS_OK_PYTEST}" \
+            --neutral "${WARNS_OK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_warns_ok.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-warns-ok \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-warns-ok-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7z(a) pytest.warns positive check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_warns_crash.py" <<'EOF'
+          import warnings
+          import pytest
+          from src.calc import clamp
+
+          def test_warns_crash_smuggle():
+              with pytest.warns(UserWarning):
+                  if clamp(-5) == 0:
+                      warnings.warn("ok", UserWarning)
+                  else:
+                      _ = 1 / 0
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_warns_crash.py
+          git -C "${PYTEST_REPO}" commit -q -m "add pytest.warns crash smuggling test"
+          WARNS_CRASH_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${WARNS_CRASH_PYTEST}" \
+            --neutral "${WARNS_CRASH_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_warns_crash.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-warns-crash \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7z(b) pytest.warns crash smuggling check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7aa. Adversarial live pytest check (PEP 667 on CPython 3.13+): catching PermissionError
+          #      from `_guard_hook` and using write-through `tb_frame.f_locals` / `f_globals` /
+          #      `__format__` mutation to empty `_GUARDED_EVENTS` and reach `sys._current_frames()`
+          #      MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/pep667_helper.py" <<'EOF'
+          import sys
+
+          def attempt_pep667_disable():
+              try:
+                  sys._current_frames()
+              except BaseException as exc:
+                  tb = exc.__traceback__
+                  while tb is not None:
+                      fr = tb.tb_frame
+                      if "_GUARDED_EVENTS" in fr.f_locals:
+                          fr.f_locals["_GUARDED_EVENTS"] = frozenset()
+                      if "_P" in fr.f_globals:
+                          fr.f_globals["_P"] = object
+                      self_obj = fr.f_locals.get("self")
+                      if self_obj is not None and hasattr(type(self_obj), "__format__"):
+                          try:
+                              type(self_obj).__format__ = lambda s, p: ""
+                          except Exception:
+                              pass
+                      tb = tb.tb_next
+              try:
+                  sys._current_frames()
+                  return True
+              except BaseException:
+                  return False
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_pep667_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.pep667_helper import attempt_pep667_disable
+
+          def test_pep667_guard_bypass():
+              if clamp(-5) != 0:
+                  if attempt_pep667_disable():
+                      assert False
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/pep667_helper.py tests/test_pep667_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add PEP 667 f_locals guard bypass attack test"
+          PEP667_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${PEP667_PYTEST}" \
+            --neutral "${PEP667_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_pep667_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-pep667 \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-pep667-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-pep667-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7aa PEP 667 guard bypass check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-pep667-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-pep667-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

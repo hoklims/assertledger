@@ -18,6 +18,8 @@ struct PytestImports {
     pytest_aliases: HashSet<String>,
     raises_aliases: HashSet<String>,
     raises_group_aliases: HashSet<String>,
+    warns_aliases: HashSet<String>,
+    deprecated_call_aliases: HashSet<String>,
     fail_aliases: HashSet<String>,
     approx_aliases: HashSet<String>,
     builtins_aliases: HashSet<String>,
@@ -122,6 +124,12 @@ fn parse_from_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
                 }
                 "RaisesGroup" => {
                     info.raises_group_aliases.insert(bound.to_string());
+                }
+                "warns" => {
+                    info.warns_aliases.insert(bound.to_string());
+                }
+                "deprecated_call" => {
+                    info.deprecated_call_aliases.insert(bound.to_string());
                 }
                 "fail" => {
                     info.fail_aliases.insert(bound.to_string());
@@ -326,6 +334,21 @@ fn tokens_contain_pytest_approx_call(tokens: &[PyToken], imports: &PytestImports
     false
 }
 
+fn is_pytest_context_assertion_call_at(
+    tokens: &[PyToken],
+    idx: usize,
+    imports: &PytestImports,
+) -> bool {
+    is_pytest_attr_call_at(tokens, idx, "raises", imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.raises_aliases, imports)
+        || is_pytest_attr_call_at(tokens, idx, "RaisesGroup", imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.raises_group_aliases, imports)
+        || is_pytest_attr_call_at(tokens, idx, "warns", imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.warns_aliases, imports)
+        || is_pytest_attr_call_at(tokens, idx, "deprecated_call", imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.deprecated_call_aliases, imports)
+}
+
 fn is_with_assertion_header(tokens: &[PyToken], imports: &PytestImports) -> bool {
     let start = match (
         tokens.first().map(|t| t.text.as_str()),
@@ -339,10 +362,7 @@ fn is_with_assertion_header(tokens: &[PyToken], imports: &PytestImports) -> bool
         return false;
     };
     for i in 0..rest.len() {
-        if is_pytest_attr_call_at(rest, i, "raises", imports)
-            || is_imported_pytest_call_at(rest, i, &imports.raises_aliases, imports)
-            || is_pytest_attr_call_at(rest, i, "RaisesGroup", imports)
-            || is_imported_pytest_call_at(rest, i, &imports.raises_group_aliases, imports)
+        if is_pytest_context_assertion_call_at(rest, i, imports)
             || is_unittest_self_assert_call_at(rest, i)
         {
             return true;
@@ -376,10 +396,7 @@ fn is_direct_assertion_statement(tokens: &[PyToken], imports: &PytestImports) ->
     if is_with_assertion_header(tokens, imports) {
         return true;
     }
-    if is_pytest_attr_call_at(tokens, 0, "raises", imports)
-        || is_imported_pytest_call_at(tokens, 0, &imports.raises_aliases, imports)
-        || is_pytest_attr_call_at(tokens, 0, "RaisesGroup", imports)
-        || is_imported_pytest_call_at(tokens, 0, &imports.raises_group_aliases, imports)
+    if is_pytest_context_assertion_call_at(tokens, 0, imports)
         || is_pytest_attr_call_at(tokens, 0, "fail", imports)
         || is_imported_pytest_call_at(tokens, 0, &imports.fail_aliases, imports)
         || is_unittest_self_assert_call_at(tokens, 0)

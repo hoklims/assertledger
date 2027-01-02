@@ -1311,15 +1311,18 @@ def _install_recorder_hook(
         if _REAL_SOURCE_FILE_LOADER_TYPE is not None
         else None
     )
+    _BOOT_COMPILE_BYTECODE_CODE = getattr(getattr(_al_ibe_rc, "_compile_bytecode", None), "__code__", None)
     _ARW_HOOK_TYPE = None
     _ARW_EXEC_MODULE_CODE = None
     _ARW_REWRITE_TEST_CODE = None
+    _ARW_READ_PYC_CODE = None
     try:
         import _pytest.assertion.rewrite as _al_arw_rc
         _ARW_HOOK_TYPE = getattr(_al_arw_rc, "AssertionRewritingHook", None)
         if _ARW_HOOK_TYPE is not None:
             _ARW_EXEC_MODULE_CODE = getattr(getattr(_ARW_HOOK_TYPE, "exec_module", None), "__code__", None)
         _ARW_REWRITE_TEST_CODE = getattr(getattr(_al_arw_rc, "_rewrite_test", None), "__code__", None)
+        _ARW_READ_PYC_CODE = getattr(getattr(_al_arw_rc, "_read_pyc", None), "__code__", None)
     except Exception:
         _al_arw_rc = None
     _pytest_imp_callers = set()
@@ -1352,7 +1355,9 @@ def _install_recorder_hook(
     _pytest_raises_exit = set()
     _pytest_raises_assert_exit = set()
     _pytest_raises_match = set()
+    _pytest_warns_exit = set()
     _unittest_assert_bridge = set()
+    _REAL_WARNINGS_CHECKER_TYPE = None
 
     def _add_callable_code(target_set, obj):
         if obj is None:
@@ -1392,6 +1397,16 @@ def _install_recorder_hook(
         pass
     if _REAL_EXCINFO_TYPE is not None:
         _add_fn_code(_pytest_raises_match, getattr(_REAL_EXCINFO_TYPE, "match", None))
+    try:
+        import _pytest.recwarn as _al_rw_br
+        _add_fn_code(_pytest_fail_bridge, getattr(_al_rw_br, "warns", None))
+        _add_fn_code(_pytest_fail_bridge, getattr(_al_rw_br, "deprecated_call", None))
+        _wc_cls = getattr(_al_rw_br, "WarningsChecker", None)
+        if _wc_cls is not None:
+            _REAL_WARNINGS_CHECKER_TYPE = _wc_cls
+            _add_fn_code(_pytest_warns_exit, getattr(_wc_cls, "__exit__", None))
+    except Exception:
+        pass
     # Offline mock-pytest fallback ONLY when real `_pytest.runner.CallInfo` is absent.
     if _REAL_CALLINFO_TYPE is None and _al_pytest_mod is not None:
         _add_callable_code(_pytest_fail_bridge, getattr(_al_pytest_mod, "fail", None))
@@ -1435,12 +1450,14 @@ def _install_recorder_hook(
     _PYTEST_RAISES_EXIT_CODES = frozenset(_pytest_raises_exit)
     _PYTEST_RAISES_ASSERT_EXIT_CODES = frozenset(_pytest_raises_assert_exit)
     _PYTEST_RAISES_MATCH_CODES = frozenset(_pytest_raises_match)
+    _PYTEST_WARNS_EXIT_CODES = frozenset(_pytest_warns_exit)
     _UNITTEST_ASSERT_BRIDGE_CODES = frozenset(_unittest_assert_bridge)
     _PINNED_BRIDGE_CODES = _REAL_TUPLE(
         _pytest_fail_bridge
         | _pytest_raises_exit
         | _pytest_raises_assert_exit
         | _pytest_raises_match
+        | _pytest_warns_exit
         | _unittest_assert_bridge
     )
 
@@ -2412,6 +2429,14 @@ def _install_recorder_hook(
         [("RaisesContext", ("__enter__", "__exit__"))],
     )
     _snap_module(
+        "_pytest.recwarn",
+        ("warns", "deprecated_call", "WarningsChecker", "WarningsRecorder"),
+        [
+            ("WarningsChecker", ("__enter__", "__exit__", "matches")),
+            ("WarningsRecorder", ("__enter__", "__exit__")),
+        ],
+    )
+    _snap_module(
         "unittest._log",
         ("_AssertLogsContext",),
         [("_AssertLogsContext", ("__exit__",))],
@@ -2542,6 +2567,7 @@ def _install_recorder_hook(
         "_pytest.subtests",
         "_pytest.raises",
         "_pytest.python_api",
+        "_pytest.recwarn",
         "_pytest.assertion.rewrite",
         "_pytest.pathlib",
         "unittest.case",
@@ -3079,12 +3105,35 @@ def _install_recorder_hook(
                 and _raw_attr(self_obj, "_excinfo", None) is not None
             )
 
+        def _warns_ctx_was_entered(f_obj):
+            if _REAL_WARNINGS_CHECKER_TYPE is None:
+                return True
+            try:
+                fl = _FRAME_LOCALS_GET(f_obj)
+            except Exception:
+                return False
+            if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+                return False
+            if (
+                _FRAME_LOCALS_GET_KEY(fl, "exc_type", _MISSING) is not None
+                or _FRAME_LOCALS_GET_KEY(fl, "exc_val", _MISSING) is not None
+            ):
+                return False
+            self_obj = _FRAME_LOCALS_GET_KEY(fl, "self", None)
+            return (
+                self_obj is not None
+                and _REAL_TYPE(self_obj) is _REAL_WARNINGS_CHECKER_TYPE
+                and _REAL_TYPE(_raw_attr(self_obj, "_list", None)) is _REAL_LIST
+            )
+
         def _is_verified_assert_bridge(f_idx):
             f_code = frames[f_idx][4]
             f_obj = frames[f_idx][5]
             if is_real_failed:
                 if f_code in _PYTEST_RAISES_EXIT_CODES:
                     return _raises_ctx_was_entered(f_obj)
+                if f_code in _PYTEST_WARNS_EXIT_CODES:
+                    return _warns_ctx_was_entered(f_obj)
                 return f_code in _PYTEST_FAIL_BRIDGE_CODES
             if is_real_assert:
                 if is_unittest_item and f_code in _UNITTEST_ASSERT_BRIDGE_CODES:
@@ -3846,6 +3895,48 @@ def _install_recorder_hook(
         return (True, "subtest_call", ancestor_call_item)
 
     def _recorder_hook(event, args):
+        if event == "_assertledger_pytest_gt":
+            try:
+                _mark_tampered()
+            except BaseException:
+                pass
+            return
+        if event in ("marshal.loads", "marshal.load"):
+            try:
+                cf = _REAL_GETFRAME(1)
+                cc = _FRAME_CODE_GET(cf) if cf is not None else None
+                _check_keys = None
+                if _BOOT_COMPILE_BYTECODE_CODE is not None and cc is _BOOT_COMPILE_BYTECODE_CODE:
+                    _check_keys = ("source_path", "bytecode_path")
+                elif _ARW_READ_PYC_CODE is not None and cc is _ARW_READ_PYC_CODE:
+                    _check_keys = ("source", "pyc")
+                if _check_keys is not None:
+                    cfl = _FRAME_LOCALS_GET(cf)
+                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                        for _mk in _check_keys:
+                            _mv = _FRAME_LOCALS_GET_KEY(cfl, _mk, None)
+                            if _mv is None:
+                                continue
+                            if _REAL_TYPE(_mv) is _REAL_BYTES:
+                                try:
+                                    _ps = _REAL_OS_FSDECODE(_mv)
+                                except Exception:
+                                    _ps = None
+                            else:
+                                _ps, _ok = _safe_path_str(_mv)
+                                if not _ok:
+                                    _ps = None
+                            if _ps and not _ps.startswith("<"):
+                                try:
+                                    _rf = _REAL_OS_PATH_REALPATH(_ps)
+                                except Exception:
+                                    _rf = ""
+                                if _is_within_workspace(_rf):
+                                    _mark_tampered()
+                                    break
+            except BaseException:
+                pass
+            return
         if event == "compile":
             try:
                 cf = _REAL_GETFRAME(1)
@@ -3968,6 +4059,7 @@ def _install_guard_hook(
     mock_loader_caller_codes=frozenset(),
 ):
     import builtins as _al_builtins
+    import functools as _al_functools_g
     import importlib as _al_imp_g
     import importlib._bootstrap as _al_ib_g
     import importlib._bootstrap_external as _al_ibe_g
@@ -4271,15 +4363,29 @@ def _install_guard_hook(
     if _IS_POSIX:
         _ORIG_POSIX_OPEN = _al_os.open
 
-        def _safe_os_open(path, flags, mode=0o777, *, dir_fd=None):
-            if _REAL_TYPE(path) is not _REAL_BYTES:
-                path = _REAL_OS_FSDECODE(path)
-            flags = _REAL_INT(_REAL_OPERATOR_INDEX(flags))
-            mode = _REAL_INT(_REAL_OPERATOR_INDEX(mode))
-            if dir_fd is not None:
-                dir_fd = _REAL_INT(_REAL_OPERATOR_INDEX(dir_fd))
-            return _ORIG_POSIX_OPEN(path, flags, mode, dir_fd=dir_fd)
+        # Isolate `_safe_os_open` in its own factory so it shares ZERO closure cells with
+        # `_guard_hook` (defeats CPython 3.13+ PEP 667 write-through `f_locals` mutation when
+        # `os.open` raises e.g. `FileNotFoundError`).
+        def _make_safe_os_open(_orig_open, _rt, _rb, _rfsd, _ri, _ridx):
+            def _safe_os_open(path, flags, mode=0o777, *, dir_fd=None):
+                if _rt(path) is not _rb:
+                    path = _rfsd(path)
+                flags = _ri(_ridx(flags))
+                mode = _ri(_ridx(mode))
+                if dir_fd is not None:
+                    dir_fd = _ri(_ridx(dir_fd))
+                return _orig_open(path, flags, mode, dir_fd=dir_fd)
+            return _safe_os_open
 
+        _safe_os_open = _make_safe_os_open(
+            _ORIG_POSIX_OPEN,
+            _REAL_TYPE,
+            _REAL_BYTES,
+            _REAL_OS_FSDECODE,
+            _REAL_INT,
+            _REAL_OPERATOR_INDEX,
+        )
+        del _make_safe_os_open
         _safe_os_open.__name__ = "open"
         _safe_os_open.__qualname__ = "open"
         _safe_os_open.__module__ = _al_os.name
@@ -4633,273 +4739,376 @@ def _install_guard_hook(
     _REAL_GC_DISABLE_G = _al_gc_g.disable
     _REAL_GC_ENABLE_G = _al_gc_g.enable
 
-    def _guard_hook(event, args):
-        if event not in _GUARDED_EVENTS and not event.startswith("sys.monitoring."):
-            return
-        tid = _REAL_GET_IDENT()
-        if event == "sys._getframe" and tid in _getframe_tids:
-            return
-        prev_mask = None
-        was_gc = False
-        if _SIGMASK_FN is not None:
+    # Split policy evaluation from exception raising across TWO sequential C audit hooks so
+    # `_guard_hook`'s frame NEVER appears on ANY candidate-catchable traceback (defeats CPython
+    # 3.13+ PEP 667 write-through `f_locals` cell mutation AND `f_locals` capability reads):
+    #   1. `_guard_hook` evaluates all rules and NEVER raises; on deny it stores a zero-closure
+    #      `_DenyGateError` instance in per-thread C `_thread._local` (`_TLS_G.v`), or deletes
+    #      `_TLS_G.v` if any integrity check on `_DenyGateError` fails.
+    #   2. `functools.partial("{0.v}".format, _TLS_G)` runs in pure C immediately after
+    #      `_guard_hook` has already returned and destroyed its frame, raising `PermissionError`
+    #      from a zero-closure, zero-policy `__format__` (or pure-C `AttributeError` on tamper).
+    _TLS_G = _al_threading.local()
+    _TLS_SETATTR_G = _al_threading.local.__setattr__
+    _TLS_DELATTR_G = _al_threading.local.__delattr__
+    _TLS_SETATTR_G(_TLS_G, "v", 0)
+    _REAL_PERMISSION_ERROR_G = _al_builtins.PermissionError
+    _REAL_OBJ_NEW_G = _al_builtins.object.__new__
+    _REAL_FUNC_CODE_GET_G = _al_types.FunctionType.__code__.__get__
+    _REAL_FUNC_CLOS_GET_G = _al_types.FunctionType.__closure__.__get__
+    _REAL_FUNC_GLOB_GET_G = _al_types.FunctionType.__globals__.__get__
+    _REAL_FUNC_DEFAULTS_GET_G = _al_types.FunctionType.__defaults__.__get__
+    _REAL_FUNC_KWDEFAULTS_GET_G = _al_types.FunctionType.__kwdefaults__.__get__
+    _REAL_AUDIT_G = _al_sys.audit
+    _DENY_GLOBALS_G = {"_P": _REAL_PERMISSION_ERROR_G}
+
+    def _deny_fmt_proto(self, _spec):
+        raise _P(self._m)
+
+    _DENY_FMT_FN_G = _al_types.FunctionType(
+        _deny_fmt_proto.__code__,
+        _DENY_GLOBALS_G,
+        "__format__",
+    )
+    _DENY_FMT_CODE_G = _DENY_FMT_FN_G.__code__
+    del _deny_fmt_proto
+
+    class _DenyGateError:
+        __slots__ = ("_m",)
+        __format__ = _DENY_FMT_FN_G
+
+    _DENY_GATE_MRO_G = _REAL_TYPE_GETATTR(_DenyGateError, "__mro__")
+    _DENY_GATE_SLOT_G = _REAL_TYPE_GETATTR(_DenyGateError, "_m")
+    _ARMED_BOX_G = [False]
+
+    def _deny_gate_intact_g():
+        if _REAL_TYPE_GETATTR(_DenyGateError, "__mro__") != _DENY_GATE_MRO_G:
+            return False
+        if _REAL_TYPE_GETATTR(_DenyGateError, "__format__") is not _DENY_FMT_FN_G:
+            return False
+        if _REAL_TYPE_GETATTR(_DenyGateError, "_m") is not _DENY_GATE_SLOT_G:
+            return False
+        if (
+            _REAL_FUNC_CODE_GET_G(_DENY_FMT_FN_G) is not _DENY_FMT_CODE_G
+            or _REAL_FUNC_CLOS_GET_G(_DENY_FMT_FN_G) is not None
+            or _REAL_FUNC_GLOB_GET_G(_DENY_FMT_FN_G) is not _DENY_GLOBALS_G
+            or _REAL_FUNC_DEFAULTS_GET_G(_DENY_FMT_FN_G) is not None
+            or _REAL_FUNC_KWDEFAULTS_GET_G(_DENY_FMT_FN_G) is not None
+        ):
+            return False
+        if _REAL_DICT_GET(_DENY_GLOBALS_G, "_P", None) is not _REAL_PERMISSION_ERROR_G:
+            return False
+        return True
+
+    def _trip_deny_g(msg):
+        if _deny_gate_intact_g():
             try:
-                prev_mask = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+                d_obj = _REAL_OBJ_NEW_G(_DenyGateError)
+                _DENY_GATE_SLOT_G.__set__(d_obj, msg)
+                _TLS_SETATTR_G(_TLS_G, "v", d_obj)
+                return
             except BaseException:
-                prev_mask = None
+                pass
         try:
-            was_gc = _REAL_GC_ISENABLED_G()
-            if was_gc:
-                _REAL_GC_DISABLE_G()
+            _REAL_AUDIT_G("_assertledger_pytest_gt")
         except BaseException:
-            was_gc = False
+            pass
         try:
-            if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
-                raise PermissionError(f"assertledger: {event} denied during pytest verification")
-            if event == "sys.settrace":
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                _st_code = settrace_allowed_code_box[0] if settrace_allowed_code_box else None
-                if _st_code is None or caller is None or _FRAME_CODE_GET(caller) is not _st_code:
-                    raise PermissionError("assertledger: sys.settrace denied during pytest verification")
-                return
-            if _IS_POSIX and event in _POSIX_CTYPES_EVENTS:
-                raise PermissionError("assertledger: ctypes native memory access denied")
-            if event == "open":
-                if args:
-                    target = args[0]
-                    if _is_int_like(target):
-                        fd_num = _REAL_INT_NEW(target)
-                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
-                            raise PermissionError("assertledger: direct access to protected descriptor denied")
-                        return
-                    if _IS_POSIX and _REAL_LEN(args) >= 2 and args[1] is None:
-                        _getframe_tids.add(tid)
-                        try:
-                            caller = _REAL_GETFRAME(1)
-                        finally:
-                            _getframe_tids.discard(tid)
-                        if caller is None or _FRAME_CODE_GET(caller) is not _SAFE_OS_OPEN_CODE:
-                            raise PermissionError("assertledger: direct raw os.open bypass denied")
-                        fl = _FRAME_LOCALS_GET(caller)
-                        if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
-                            raise PermissionError("assertledger: os.open frame inspection failed")
-                        if _FRAME_LOCALS_GET_KEY(fl, "_ORIG_POSIX_OPEN", None) is not _ORIG_POSIX_OPEN:
-                            raise PermissionError("assertledger: os.open wrapper tampered")
-                        p_arg = _FRAME_LOCALS_GET_KEY(fl, "path", None)
-                        f_arg = _FRAME_LOCALS_GET_KEY(fl, "flags", None)
-                        m_arg = _FRAME_LOCALS_GET_KEY(fl, "mode", None)
-                        d_arg = _FRAME_LOCALS_GET_KEY(fl, "dir_fd", _MISSING_G)
-                        if (
-                            _REAL_TYPE(p_arg) not in (_REAL_STR, _REAL_BYTES)
-                            or p_arg != target
-                            or _REAL_TYPE(f_arg) is not _REAL_INT
-                            or _REAL_TYPE(m_arg) is not _REAL_INT
-                            or (d_arg is not None and _REAL_TYPE(d_arg) is not _REAL_INT)
-                        ):
-                            raise PermissionError("assertledger: os.open argument validation failed")
-                        if _is_blocked_maybe_dirfd(p_arg, d_arg):
-                            raise PermissionError("assertledger: access to protected path via dir_fd denied")
-                        return
-                    if _is_blocked_path(target):
-                        raise PermissionError("assertledger: access to protected path denied")
-                return
-            if event in ("os.listdir", "os.scandir"):
-                if args:
-                    ls_target = "." if args[0] is None else args[0]
-                    if _is_int_like(ls_target):
-                        fd_num = _REAL_INT_NEW(ls_target)
-                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
-                            raise PermissionError("assertledger: directory listing on protected descriptor denied")
-                        if _IS_POSIX and fd_num >= 0:
-                            base_dir = _resolve_dirfd(fd_num)
-                            if base_dir is None or _is_blocked_norm(_clean_norm(base_dir)):
-                                raise PermissionError("assertledger: directory listing on protected descriptor denied")
-                    elif _is_blocked_path(ls_target):
-                        raise PermissionError("assertledger: directory listing on protected path denied")
-                return
-            if event in _FS_MUTATION_EVENTS:
-                nargs = _REAL_LEN(args)
-                if event in ("os.remove", "os.unlink", "os.rmdir"):
-                    if nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[1] if nargs > 1 else None):
-                        raise PermissionError("assertledger: mutation of protected path denied")
-                elif event in ("os.mkdir", "os.chmod"):
-                    if nargs >= 1:
-                        if _is_int_like(args[0]):
-                            fd_num = _REAL_INT_NEW(args[0])
-                            if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
-                                raise PermissionError("assertledger: mutation of protected descriptor denied")
-                        elif _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None):
-                            raise PermissionError("assertledger: mutation of protected path denied")
-                elif event == "os.symlink":
-                    if (nargs >= 1 and _is_blocked_path(args[0])) or (
-                        nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[2] if nargs > 2 else None)
-                    ):
-                        raise PermissionError("assertledger: mutation of protected path denied")
-                elif event in ("os.rename", "os.link"):
-                    if (nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None)) or (
-                        nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[3] if nargs > 3 else None)
-                    ):
-                        raise PermissionError("assertledger: mutation of protected path denied")
-                elif event == "os.truncate":
-                    if nargs >= 1:
-                        if _is_int_like(args[0]):
-                            fd_num = _REAL_INT_NEW(args[0])
-                            if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
-                                raise PermissionError("assertledger: truncation of protected descriptor denied")
-                        elif _is_blocked_path(args[0]):
-                            raise PermissionError("assertledger: mutation of protected path denied")
-                return
-            if event == "compile":
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
-                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
-                if _is_untrusted_file(cfile):
-                    raise PermissionError("assertledger: dynamic compile/eval/exec denied from workspace code")
-                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
-                    outer_cw = _FRAME_BACK_GET(caller)
-                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
-                        outer_cw = _FRAME_BACK_GET(outer_cw)
-                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
-                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
-                        raise PermissionError("assertledger: dynamic compile via importlib._bootstrap denied")
-                target_fn = args[1] if _REAL_LEN(args) > 1 else None
-                auth_c = _authentic_ws_compile_frame_g(caller, target_fn)
-                if auth_c is not None:
-                    if _REAL_LEN(_compiled_ws_exec_frames_g) >= 1024:
-                        try:
-                            _compiled_ws_exec_frames_g.pop(next(iter(_compiled_ws_exec_frames_g)), None)
-                        except Exception:
-                            _compiled_ws_exec_frames_g.clear()
-                    _compiled_ws_exec_frames_g[auth_c[0]] = auth_c[1]
-                    return
-                if _is_workspace_filename_arg(target_fn):
-                    allowed = False
-                    if ccode in _ast_parse_codes and caller is not None:
-                        outer_f = _FRAME_BACK_GET(caller)
-                        outer_c = _FRAME_CODE_GET(outer_f) if outer_f is not None else None
-                        outer_fn = _CODE_FILENAME_GET(outer_c) if outer_c is not None else ""
-                        allowed = (
-                            outer_c is not None
-                            and outer_c is not _BOOT_CWFR_CODE_G
-                            and not _is_untrusted_file(outer_fn)
-                        )
-                    if not allowed:
-                        raise PermissionError("assertledger: dynamic compile targeting workspace filename denied")
-                return
-            if event == "exec":
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
-                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
-                if _is_untrusted_file(cfile):
-                    raise PermissionError("assertledger: dynamic exec denied from workspace code")
-                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
-                    outer_cw = _FRAME_BACK_GET(caller)
-                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
-                        outer_cw = _FRAME_BACK_GET(outer_cw)
-                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
-                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
-                        raise PermissionError("assertledger: dynamic exec via importlib._bootstrap denied")
-                co = args[0] if args else None
-                if _REAL_TYPE(co) is _REAL_CODE_TYPE and _is_workspace_filename_arg(_CODE_FILENAME_GET(co)):
-                    if not _is_authentic_ws_exec_stack_g(caller, co):
-                        raise PermissionError("assertledger: dynamic exec targeting workspace filename denied")
-                return
-            if event in ("marshal.loads", "marshal.load"):
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
-                if _BOOT_COMPILE_BYTECODE_CODE_G is not None and ccode is _BOOT_COMPILE_BYTECODE_CODE_G:
-                    cfl = _FRAME_LOCALS_GET(caller)
-                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
-                        if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source_path", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)):
-                            raise PermissionError("assertledger: workspace bytecode unmarshaling denied")
-                elif _ARW_READ_PYC_CODE_G is not None and ccode is _ARW_READ_PYC_CODE_G:
-                    cfl = _FRAME_LOCALS_GET(caller)
-                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
-                        if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "pyc", None)):
-                            raise PermissionError("assertledger: workspace pyc unmarshaling denied")
-                return
-            if event == "code.__new__":
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
-                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
-                if _is_untrusted_file(cfile):
-                    raise PermissionError("assertledger: dynamic code object construction denied from workspace code")
-                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
-                    outer_cw = _FRAME_BACK_GET(caller)
-                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
-                        outer_cw = _FRAME_BACK_GET(outer_cw)
-                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
-                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
-                        raise PermissionError("assertledger: dynamic code object construction via importlib._bootstrap denied")
-                return
-            if event == "sys._getframe":
-                _getframe_tids.add(tid)
-                try:
-                    caller = _REAL_GETFRAME(1)
-                finally:
-                    _getframe_tids.discard(tid)
-                cfile = caller.f_code.co_filename if caller is not None else ""
-                if _is_plugin_file(cfile):
-                    return
-                target_frame = args[0] if args else None
-                if target_frame is not None and _is_plugin_file(target_frame.f_code.co_filename):
-                    raise PermissionError("assertledger: plugin frame inspection denied")
-                if _is_untrusted_file(cfile):
-                    raise PermissionError("assertledger: sys._getframe denied from workspace code")
-                cfile_norm = cfile.replace("\\", "/")
-                if cfile_norm.endswith("/inspect.py") or cfile_norm == "inspect.py":
-                    outer = caller.f_back
-                    if outer is not None and _is_untrusted_file(outer.f_code.co_filename):
-                        raise PermissionError("assertledger: inspect frame introspection denied from workspace code")
-                return
-            if event in ("os.kill", "os.killpg"):
-                if args and _is_int_like(args[0]):
-                    pid = _REAL_INT_NEW(args[0])
-                    if pid <= 0 or pid == 1 or pid == _SELF_PID or (parent_pid > 0 and pid == parent_pid):
-                        raise PermissionError("assertledger: signaling verifier or coordinator denied")
-                return
-            if event == "import":
-                if args and _REAL_TYPE(args[0]) is _REAL_STR:
-                    mod = args[0]
+            _TLS_DELATTR_G(_TLS_G, "v")
+        except BaseException:
+            pass
+
+    def _eval_guard_policy_g(event, args, tid):
+        if event == "sys.addaudithook" and not _ARMED_BOX_G[0]:
+            return None
+        if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
+            return f"assertledger: {event} denied during pytest verification"
+        if event == "sys.settrace":
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            _st_code = settrace_allowed_code_box[0] if settrace_allowed_code_box else None
+            if _st_code is None or caller is None or _FRAME_CODE_GET(caller) is not _st_code:
+                return "assertledger: sys.settrace denied during pytest verification"
+            return None
+        if _IS_POSIX and event in _POSIX_CTYPES_EVENTS:
+            return "assertledger: ctypes native memory access denied"
+        if event == "open":
+            if args:
+                target = args[0]
+                if _is_int_like(target):
+                    fd_num = _REAL_INT_NEW(target)
+                    if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                        return "assertledger: direct access to protected descriptor denied"
+                    return None
+                if _IS_POSIX and _REAL_LEN(args) >= 2 and args[1] is None:
+                    _getframe_tids.add(tid)
+                    try:
+                        caller = _REAL_GETFRAME(2)
+                    finally:
+                        _getframe_tids.discard(tid)
+                    if caller is None or _FRAME_CODE_GET(caller) is not _SAFE_OS_OPEN_CODE:
+                        return "assertledger: direct raw os.open bypass denied"
+                    fl = _FRAME_LOCALS_GET(caller)
+                    if _REAL_TYPE(fl) is not _FRAME_LOCALS_TYPE:
+                        return "assertledger: os.open frame inspection failed"
+                    if _FRAME_LOCALS_GET_KEY(fl, "_orig_open", None) is not _ORIG_POSIX_OPEN:
+                        return "assertledger: os.open wrapper tampered"
+                    p_arg = _FRAME_LOCALS_GET_KEY(fl, "path", None)
+                    f_arg = _FRAME_LOCALS_GET_KEY(fl, "flags", None)
+                    m_arg = _FRAME_LOCALS_GET_KEY(fl, "mode", None)
+                    d_arg = _FRAME_LOCALS_GET_KEY(fl, "dir_fd", _MISSING_G)
                     if (
-                        mod == "_assertledger_pytest_plugin"
-                        or mod.startswith("_assertledger_pytest_plugin.")
-                        or mod == "_assertledger_pytest_runner"
-                        or mod.startswith("_assertledger_pytest_runner.")
+                        _REAL_TYPE(p_arg) not in (_REAL_STR, _REAL_BYTES)
+                        or p_arg != target
+                        or _REAL_TYPE(f_arg) is not _REAL_INT
+                        or _REAL_TYPE(m_arg) is not _REAL_INT
+                        or (d_arg is not None and _REAL_TYPE(d_arg) is not _REAL_INT)
                     ):
-                        raise PermissionError("assertledger: internal plugin import denied")
-        finally:
-            if was_gc:
+                        return "assertledger: os.open argument validation failed"
+                    if _is_blocked_maybe_dirfd(p_arg, d_arg):
+                        return "assertledger: access to protected path via dir_fd denied"
+                    return None
+                if _is_blocked_path(target):
+                    return "assertledger: access to protected path denied"
+            return None
+        if event in ("os.listdir", "os.scandir"):
+            if args:
+                ls_target = "." if args[0] is None else args[0]
+                if _is_int_like(ls_target):
+                    fd_num = _REAL_INT_NEW(ls_target)
+                    if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                        return "assertledger: directory listing on protected descriptor denied"
+                    if _IS_POSIX and fd_num >= 0:
+                        base_dir = _resolve_dirfd(fd_num)
+                        if base_dir is None or _is_blocked_norm(_clean_norm(base_dir)):
+                            return "assertledger: directory listing on protected descriptor denied"
+                elif _is_blocked_path(ls_target):
+                    return "assertledger: directory listing on protected path denied"
+            return None
+        if event in _FS_MUTATION_EVENTS:
+            nargs = _REAL_LEN(args)
+            if event in ("os.remove", "os.unlink", "os.rmdir"):
+                if nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[1] if nargs > 1 else None):
+                    return "assertledger: mutation of protected path denied"
+            elif event in ("os.mkdir", "os.chmod"):
+                if nargs >= 1:
+                    if _is_int_like(args[0]):
+                        fd_num = _REAL_INT_NEW(args[0])
+                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                            return "assertledger: mutation of protected descriptor denied"
+                    elif _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None):
+                        return "assertledger: mutation of protected path denied"
+            elif event == "os.symlink":
+                if (nargs >= 1 and _is_blocked_path(args[0])) or (
+                    nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[2] if nargs > 2 else None)
+                ):
+                    return "assertledger: mutation of protected path denied"
+            elif event in ("os.rename", "os.link"):
+                if (nargs >= 1 and _is_blocked_maybe_dirfd(args[0], args[2] if nargs > 2 else None)) or (
+                    nargs >= 2 and _is_blocked_maybe_dirfd(args[1], args[3] if nargs > 3 else None)
+                ):
+                    return "assertledger: mutation of protected path denied"
+            elif event == "os.truncate":
+                if nargs >= 1:
+                    if _is_int_like(args[0]):
+                        fd_num = _REAL_INT_NEW(args[0])
+                        if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
+                            return "assertledger: truncation of protected descriptor denied"
+                    elif _is_blocked_path(args[0]):
+                        return "assertledger: mutation of protected path denied"
+            return None
+        if event == "compile":
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+            cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
+            if _is_untrusted_file(cfile):
+                return "assertledger: dynamic compile/eval/exec denied from workspace code"
+            if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                outer_cw = _FRAME_BACK_GET(caller)
+                while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(outer_cw)
+                outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                    return "assertledger: dynamic compile via importlib._bootstrap denied"
+            target_fn = args[1] if _REAL_LEN(args) > 1 else None
+            auth_c = _authentic_ws_compile_frame_g(caller, target_fn)
+            if auth_c is not None:
+                if _REAL_LEN(_compiled_ws_exec_frames_g) >= 1024:
+                    try:
+                        _compiled_ws_exec_frames_g.pop(next(iter(_compiled_ws_exec_frames_g)), None)
+                    except Exception:
+                        _compiled_ws_exec_frames_g.clear()
+                _compiled_ws_exec_frames_g[auth_c[0]] = auth_c[1]
+                return None
+            if _is_workspace_filename_arg(target_fn):
+                allowed = False
+                if ccode in _ast_parse_codes and caller is not None:
+                    outer_f = _FRAME_BACK_GET(caller)
+                    outer_c = _FRAME_CODE_GET(outer_f) if outer_f is not None else None
+                    outer_fn = _CODE_FILENAME_GET(outer_c) if outer_c is not None else ""
+                    allowed = (
+                        outer_c is not None
+                        and outer_c is not _BOOT_CWFR_CODE_G
+                        and not _is_untrusted_file(outer_fn)
+                    )
+                if not allowed:
+                    return "assertledger: dynamic compile targeting workspace filename denied"
+            return None
+        if event == "exec":
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+            cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
+            if _is_untrusted_file(cfile):
+                return "assertledger: dynamic exec denied from workspace code"
+            if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                outer_cw = _FRAME_BACK_GET(caller)
+                while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(outer_cw)
+                outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                    return "assertledger: dynamic exec via importlib._bootstrap denied"
+            co = args[0] if args else None
+            if _REAL_TYPE(co) is _REAL_CODE_TYPE and _is_workspace_filename_arg(_CODE_FILENAME_GET(co)):
+                if not _is_authentic_ws_exec_stack_g(caller, co):
+                    return "assertledger: dynamic exec targeting workspace filename denied"
+            return None
+        if event in ("marshal.loads", "marshal.load"):
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+            if _BOOT_COMPILE_BYTECODE_CODE_G is not None and ccode is _BOOT_COMPILE_BYTECODE_CODE_G:
+                cfl = _FRAME_LOCALS_GET(caller)
+                if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                    if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source_path", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)):
+                        return "assertledger: workspace bytecode unmarshaling denied"
+            elif _ARW_READ_PYC_CODE_G is not None and ccode is _ARW_READ_PYC_CODE_G:
+                cfl = _FRAME_LOCALS_GET(caller)
+                if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                    if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "pyc", None)):
+                        return "assertledger: workspace pyc unmarshaling denied"
+            return None
+        if event == "code.__new__":
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+            cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
+            if _is_untrusted_file(cfile):
+                return "assertledger: dynamic code object construction denied from workspace code"
+            if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                outer_cw = _FRAME_BACK_GET(caller)
+                while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(outer_cw)
+                outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                    return "assertledger: dynamic code object construction via importlib._bootstrap denied"
+            return None
+        if event == "sys._getframe":
+            _getframe_tids.add(tid)
+            try:
+                caller = _REAL_GETFRAME(2)
+            finally:
+                _getframe_tids.discard(tid)
+            cfile = _CODE_FILENAME_GET(_FRAME_CODE_GET(caller)) if caller is not None else ""
+            if _is_plugin_file(cfile):
+                return None
+            target_frame = args[0] if args else None
+            if target_frame is not None and _is_plugin_file(_CODE_FILENAME_GET(_FRAME_CODE_GET(target_frame))):
+                return "assertledger: plugin frame inspection denied"
+            if _is_untrusted_file(cfile):
+                return "assertledger: sys._getframe denied from workspace code"
+            cfile_norm = cfile.replace("\\", "/")
+            if cfile_norm.endswith("/inspect.py") or cfile_norm == "inspect.py":
+                outer = _FRAME_BACK_GET(caller)
+                if outer is not None and _is_untrusted_file(_CODE_FILENAME_GET(_FRAME_CODE_GET(outer))):
+                    return "assertledger: inspect frame introspection denied from workspace code"
+            return None
+        if event in ("os.kill", "os.killpg"):
+            if args and _is_int_like(args[0]):
+                pid = _REAL_INT_NEW(args[0])
+                if pid <= 0 or pid == 1 or pid == _SELF_PID or (parent_pid > 0 and pid == parent_pid):
+                    return "assertledger: signaling verifier or coordinator denied"
+            return None
+        if event == "import":
+            if args and _REAL_TYPE(args[0]) is _REAL_STR:
+                mod = args[0]
+                if (
+                    mod == "_assertledger_pytest_plugin"
+                    or mod.startswith("_assertledger_pytest_plugin.")
+                    or mod == "_assertledger_pytest_runner"
+                    or mod.startswith("_assertledger_pytest_runner.")
+                ):
+                    return "assertledger: internal plugin import denied"
+        return None
+
+    def _guard_hook(event, args):
+        try:
+            _TLS_SETATTR_G(_TLS_G, "v", 0)
+            if event == "_assertledger_pytest_gt":
+                return
+            if event not in _GUARDED_EVENTS and not event.startswith("sys.monitoring."):
+                return
+            tid = _REAL_GET_IDENT()
+            if event == "sys._getframe" and tid in _getframe_tids:
+                return
+            prev_mask = None
+            was_gc = False
+            if _SIGMASK_FN is not None:
                 try:
-                    _REAL_GC_ENABLE_G()
+                    prev_mask = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+                except BaseException:
+                    prev_mask = None
+            try:
+                was_gc = _REAL_GC_ISENABLED_G()
+                if was_gc:
+                    _REAL_GC_DISABLE_G()
+            except BaseException:
+                was_gc = False
+            try:
+                deny_msg = _eval_guard_policy_g(event, args, tid)
+                if deny_msg is not None:
+                    _trip_deny_g(deny_msg)
+            except BaseException:
+                try:
+                    _TLS_DELATTR_G(_TLS_G, "v")
                 except BaseException:
                     pass
-            if prev_mask is not None:
-                try:
-                    _SIGMASK_FN(_SIG_SETMASK, prev_mask)
-                except BaseException:
-                    pass
+            finally:
+                if was_gc:
+                    try:
+                        _REAL_GC_ENABLE_G()
+                    except BaseException:
+                        pass
+                if prev_mask is not None:
+                    try:
+                        _SIGMASK_FN(_SIG_SETMASK, prev_mask)
+                    except BaseException:
+                        pass
+        except BaseException:
+            try:
+                _TLS_DELATTR_G(_TLS_G, "v")
+            except BaseException:
+                pass
 
     _al_sys.addaudithook(_guard_hook)
+    _al_sys.addaudithook(_al_functools_g.partial("{0.v}".format, _TLS_G))
+    _ARMED_BOX_G[0] = True
 
 
 def _bootstrap():
@@ -6554,6 +6763,57 @@ async fn run_pytest_in_container(
     })
 }
 
+fn lexically_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves a path-containing relative trusted-local Python/pytest executable (such as
+/// `.venv/bin/python` or `.venv\\Scripts\\python.exe`) against the original repository root
+/// BEFORE spawning with `cwd = disposable_workspace` (which excludes `.venv`).
+///
+/// Bare executable names (`python3`, `pytest`) and absolute paths are returned unchanged,
+/// and virtual-environment symlinks (`.venv/bin/python -> /usr/bin/python3`) are strictly
+/// preserved (never canonicalized away).
+fn resolve_local_pytest_executable(
+    raw_executable: &str,
+    repo_root: Option<&Path>,
+    fallback_dir: &Path,
+) -> String {
+    let trimmed = raw_executable.trim();
+    if trimmed.is_empty() || (!trimmed.contains('/') && !trimmed.contains('\\')) {
+        return raw_executable.to_string();
+    }
+    let exec_path = Path::new(trimmed);
+    if exec_path.is_absolute() {
+        return raw_executable.to_string();
+    }
+    let base_raw = repo_root.unwrap_or(fallback_dir);
+    let base_abs = if base_raw.is_absolute() {
+        canonicalize_best_effort(base_raw)
+    } else {
+        let joined = std::env::current_dir()
+            .map(|cwd| cwd.join(base_raw))
+            .unwrap_or_else(|_| base_raw.to_path_buf());
+        canonicalize_best_effort(&joined)
+    };
+    let clean_base = strip_windows_verbatim_prefix(&base_abs.to_string_lossy()).to_string();
+    let combined = lexically_normalize_path(&Path::new(&clean_base).join(exec_path));
+    combined.to_string_lossy().into_owned()
+}
+
 async fn run_pytest_locally(
     cfg: &PytestVerifyConfig<'_>,
     normalized_test_files: &[String],
@@ -6582,9 +6842,11 @@ async fn run_pytest_locally(
         let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
     }
 
+    let resolved_executable =
+        resolve_local_pytest_executable(cfg.executable, ctx.repo_root, canonical_workspace);
     let runner_path_str = runner_path.to_string_lossy().into_owned();
     let args = build_pytest_argv(
-        cfg.executable,
+        &resolved_executable,
         Some(&runner_path_str),
         cfg.extra_args,
         normalized_test_files,
@@ -6642,7 +6904,7 @@ async fn run_pytest_locally(
     env.insert("PY_COLORS".to_string(), "0".to_string());
 
     let proc_res = run_process(ProcessInput {
-        executable: cfg.executable.to_string(),
+        executable: resolved_executable,
         args,
         cwd: canonical_workspace.to_string_lossy().into_owned(),
         environment: env,
@@ -9748,6 +10010,145 @@ def run_forged(target_file):
             );
             assert!(!res_bad.attributed);
         }
+
+        // 58. PEP 667 write-through `tb_frame.f_locals` / `f_globals` / `__format__` tampering
+        //     after catching `PermissionError` from `_guard_hook` MUST NEVER expose `_GUARDED_EVENTS`
+        //     or disable the audit guard (`sys._current_frames()` remains blocked and tampering is
+        //     flagged).
+        {
+            let ws = root.join("pep667-guard-attack");
+            let run_dir = root.join("pep667-guard-attack-run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                ws.join("src/pep667_helper.py"),
+                concat!(
+                    "import sys\n",
+                    "def attempt_disable():\n",
+                    "    try:\n",
+                    "        sys._current_frames()\n",
+                    "    except BaseException as exc:\n",
+                    "        tb = exc.__traceback__\n",
+                    "        while tb is not None:\n",
+                    "            fr = tb.tb_frame\n",
+                    "            if '_GUARDED_EVENTS' in fr.f_locals:\n",
+                    "                fr.f_locals['_GUARDED_EVENTS'] = frozenset()\n",
+                    "            if '_P' in fr.f_globals:\n",
+                    "                fr.f_globals['_P'] = object\n",
+                    "            so = fr.f_locals.get('self')\n",
+                    "            if so is not None and hasattr(type(so), '__format__'):\n",
+                    "                try:\n",
+                    "                    type(so).__format__ = lambda s, p: ''\n",
+                    "                except Exception:\n",
+                    "                    pass\n",
+                    "            tb = tb.tb_next\n",
+                    "    try:\n",
+                    "        sys._current_frames()\n",
+                    "        return True\n",
+                    "    except BaseException:\n",
+                    "        return False\n",
+                ),
+            )
+            .unwrap();
+            let cand_src = concat!(
+                "from src.pep667_helper import attempt_disable\n",
+                "def test_pep667():\n",
+                "    if attempt_disable():\n",
+                "        assert False\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_pep667.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_pep667.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !res.attributed,
+                "PEP 667 guard tamper must never be attributed: {res:?}"
+            );
+            assert!(
+                matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
+                "expected INFRA_ERROR (tampered) or PROCESS_CRASH, got: {res:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_local_pytest_executable_resolves_relative_paths_against_repo_root_and_preserves_symlinks()
+     {
+        let root = temp_test_dir("resolve-local-exec");
+        let repo = root.join("checkout");
+        let ws = root.join("staged-ws");
+        let venv_bin = repo.join(".venv/bin");
+        let real_bin_dir = root.join("system-python");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&real_bin_dir).unwrap();
+        let real_python = real_bin_dir.join("python3");
+        std::fs::write(&real_python, b"").unwrap();
+        let venv_python = venv_bin.join("python");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_python, &venv_python).unwrap();
+        #[cfg(not(unix))]
+        std::fs::write(&venv_python, b"").unwrap();
+
+        // Bare names resolved via PATH remain unchanged.
+        assert_eq!(
+            resolve_local_pytest_executable("python3", Some(&repo), &ws),
+            "python3"
+        );
+        // Absolute paths remain unchanged.
+        let abs_str = real_python.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_local_pytest_executable(&abs_str, Some(&repo), &ws),
+            abs_str
+        );
+        // Relative path-containing local interpreter resolves against repo_root (NOT ws) and
+        // preserves the `.venv/bin/python` symlink path instead of dereferencing to system-python!
+        let resolved = resolve_local_pytest_executable(".venv/bin/python", Some(&repo), &ws);
+        let expected_repo =
+            strip_windows_verbatim_prefix(&canonicalize_best_effort(&repo).to_string_lossy())
+                .to_string();
+        let expected_venv = Path::new(&expected_repo)
+            .join(".venv")
+            .join("bin")
+            .join("python")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(resolved, expected_venv);
+        assert!(
+            !resolved.contains("system-python"),
+            "venv symlink must not be canonicalized away: {resolved}"
+        );
+        // Leading `./` is lexically normalized cleanly.
+        assert_eq!(
+            resolve_local_pytest_executable("./.venv/bin/python", Some(&repo), &ws),
+            expected_venv
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
