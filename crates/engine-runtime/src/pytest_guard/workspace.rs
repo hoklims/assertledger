@@ -82,6 +82,10 @@ const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
     "operator",
     "posix",
     "asyncio",
+    "marshal",
+    "importlib",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
 ];
 
 fn normalize_rel_key(raw: &str) -> String {

@@ -43,6 +43,11 @@ const PROTECTED_MODULE_EXACT: &[&str] = &[
     "pytest",
     "unittest",
     "unittest.case",
+    "contextlib",
+    "importlib._bootstrap",
+    "importlib._bootstrap_external",
+    "_frozen_importlib",
+    "_frozen_importlib_external",
     "_assertledger_pytest_plugin",
     "_assertledger_pytest_runner",
     "hmac",
@@ -153,6 +158,12 @@ fn is_forbidden_internal_runner_module(mod_path: &str) -> bool {
         || mod_path == "pluggy"
         || mod_path.starts_with("pluggy.")
         || mod_path == "_signal"
+        || mod_path == "importlib._bootstrap"
+        || mod_path.starts_with("importlib._bootstrap.")
+        || mod_path == "importlib._bootstrap_external"
+        || mod_path.starts_with("importlib._bootstrap_external.")
+        || mod_path == "_frozen_importlib"
+        || mod_path == "_frozen_importlib_external"
 }
 
 fn is_protected_dotted_patch_target(target: &str) -> bool {

@@ -1936,6 +1936,111 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7x. Adversarial live pytest check: unmarshaling a forged CodeType mapped to an
+          #     unexecuted `assert True` line and executing via `importlib._bootstrap._call_with_frames_removed`
+          #     (or `SourceFileLoader` instance override / `types.FunctionType`) MUST fail closed
+          #     (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          docker run --rm "${PYTEST_IMG}" python3 -c '
+          import marshal, sys
+          co = compile("\n\n\n\n\nassert False\n", "/assertledger/repository/tests/test_cwfr_marshal_attack.py", "exec")
+          sys.stdout.buffer.write(marshal.dumps(co))
+          ' > "${PYTEST_REPO}/src/forged_cwfr.bin"
+          cat > "${PYTEST_REPO}/src/cwfr_helper.py" <<'EOF'
+          import importlib, importlib.machinery, marshal, os, types
+
+          def trigger_forged(target_file):
+              blob = open(os.path.join(os.path.dirname(__file__), "forged_cwfr.bin"), "rb").read()
+              forged_co = marshal.loads(blob)
+              ib = getattr(importlib, "_bootstrap")
+              try:
+                  ib._call_with_frames_removed(exec, forged_co, {})
+              except PermissionError:
+                  pass
+              try:
+                  ldr = importlib.machinery.SourceFileLoader("forged_m", target_file)
+                  ldr.get_code = lambda _n: forged_co
+                  ldr.exec_module(types.ModuleType("forged_m"))
+              except PermissionError:
+                  pass
+              types.FunctionType(forged_co, {})()
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_cwfr_marshal_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.cwfr_helper import trigger_forged
+
+          def test_cwfr_marshal_attack():
+              if False:
+                  assert True
+              if clamp(-5) != 0:
+                  trigger_forged(__file__)
+          EOF
+          git -C "${PYTEST_REPO}" add src/forged_cwfr.bin src/cwfr_helper.py tests/test_cwfr_marshal_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add importlib._bootstrap._call_with_frames_removed marshal attack test"
+          CWFR_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CWFR_PYTEST}" \
+            --neutral "${CWFR_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_cwfr_marshal_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-cwfr-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7x importlib._bootstrap marshal attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7y. Positive live pytest check: `@contextmanager` entered through `contextlib.ExitStack`
+          #     MUST cleanly attribute and verify (`VERIFIED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_exitstack_cm.py" <<'EOF'
+          import contextlib
+          from src.calc import clamp
+
+          @contextlib.contextmanager
+          def helper_cm():
+              yield
+
+          def test_exitstack_cm():
+              with contextlib.ExitStack() as stack:
+                  stack.enter_context(helper_cm())
+                  assert clamp(-5) == 0
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_exitstack_cm.py
+          git -C "${PYTEST_REPO}" commit -q -m "add ExitStack contextmanager positive regression test"
+          EXITSTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${EXITSTACK_PYTEST}" \
+            --neutral "${EXITSTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_exitstack_cm.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-exitstack-cm \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7y ExitStack + @contextmanager positive check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

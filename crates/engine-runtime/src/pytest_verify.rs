@@ -880,6 +880,7 @@ def _install_recorder_hook(
 
     _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
     _REAL_BASE_EXCEPTION = _al_builtins.BaseException
+    _REAL_STOP_ITERATION = _al_builtins.StopIteration
     _REAL_TYPE = _al_builtins.type
     _REAL_ISINSTANCE = _al_builtins.isinstance
     _REAL_INT = _al_builtins.int
@@ -977,6 +978,7 @@ def _install_recorder_hook(
     )
     _REAL_OS_WRITE = _al_os.write
     _REAL_OS_CLOSE = _al_os.close
+    _REAL_OS_FSDECODE = _al_os.fsdecode
     _REAL_OS_PATH_REALPATH = _al_os.path.realpath
     _REAL_OS_PATH_NORMCASE = _al_os.path.normcase
     _REAL_OS_PATH_JOIN = _al_os.path.join
@@ -1257,6 +1259,7 @@ def _install_recorder_hook(
                             _fn = getattr(_cmv, "__func__", None) or getattr(_cmv, "fget", None) or _cmv
                             _add_fn_code_tree(_runner_unwind_codes, _fn)
     _ctx_exit_codes = set()
+    _exit_stack_codes = set()
     try:
         import contextlib as _al_ctx_rc
         _gcm = getattr(_al_ctx_rc, "_GeneratorContextManager", None)
@@ -1267,20 +1270,77 @@ def _install_recorder_hook(
         if _agcm is not None:
             _add_fn_code_tree(_runner_unwind_codes, getattr(_agcm, "__aexit__", None))
             _add_fn_code_tree(_ctx_exit_codes, getattr(_agcm, "__aexit__", None))
+        _es_cls = getattr(_al_ctx_rc, "ExitStack", None)
+        if _es_cls is not None:
+            _add_fn_code_tree(_runner_unwind_codes, getattr(_es_cls, "__exit__", None))
+            _add_fn_code_tree(_exit_stack_codes, getattr(_es_cls, "__exit__", None))
+        _aes_cls = getattr(_al_ctx_rc, "AsyncExitStack", None)
+        if _aes_cls is not None:
+            _add_fn_code_tree(_runner_unwind_codes, getattr(_aes_cls, "__aexit__", None))
+            _add_fn_code_tree(_exit_stack_codes, getattr(_aes_cls, "__aexit__", None))
     except Exception:
         pass
     _CTX_EXIT_CODES = frozenset(_ctx_exit_codes)
+    _EXIT_STACK_CODES = frozenset(_exit_stack_codes)
     _TRUSTED_RUNNER_UNWIND_CODES = frozenset(_runner_unwind_codes)
 
-    _ws_exec_loader_codes = set()
+    import importlib as _al_imp_rc
+    import importlib._bootstrap as _al_ib_rc
+    import importlib._bootstrap_external as _al_ibe_rc
+
+    _REAL_COMPILE = _al_builtins.compile
+    _REAL_EXEC = _al_builtins.exec
+    _BOOT_CWFR_CODE = getattr(getattr(_al_ib_rc, "_call_with_frames_removed", None), "__code__", None)
+    _BOOT_LOAD_UNLOCKED_CODE = getattr(getattr(_al_ib_rc, "_load_unlocked", None), "__code__", None)
+    _BOOT_FIND_AND_LOAD_UNLOCKED_CODE = getattr(getattr(_al_ib_rc, "_find_and_load_unlocked", None), "__code__", None)
+    _BOOT_EXEC_CODE = getattr(getattr(_al_ib_rc, "_exec", None), "__code__", None)
+    _BOOT_RELOAD_CODE = getattr(getattr(_al_imp_rc, "reload", None), "__code__", None)
+    _REAL_SOURCE_FILE_LOADER_TYPE = getattr(_al_ibe_rc, "SourceFileLoader", None)
+    _BOOT_SRC_EXEC_MODULE_CODE = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE, "exec_module", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE is not None
+        else None
+    )
+    _BOOT_SRC_GET_CODE = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE, "get_code", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE is not None
+        else None
+    )
+    _BOOT_SRC_TO_CODE = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE, "source_to_code", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE is not None
+        else None
+    )
+    _ARW_HOOK_TYPE = None
+    _ARW_EXEC_MODULE_CODE = None
+    _ARW_REWRITE_TEST_CODE = None
     try:
         import _pytest.assertion.rewrite as _al_arw_rc
-        _arw_hook = getattr(_al_arw_rc, "AssertionRewritingHook", None)
-        if _arw_hook is not None:
-            _add_fn_code_tree(_ws_exec_loader_codes, getattr(_arw_hook, "exec_module", None))
+        _ARW_HOOK_TYPE = getattr(_al_arw_rc, "AssertionRewritingHook", None)
+        if _ARW_HOOK_TYPE is not None:
+            _ARW_EXEC_MODULE_CODE = getattr(getattr(_ARW_HOOK_TYPE, "exec_module", None), "__code__", None)
+        _ARW_REWRITE_TEST_CODE = getattr(getattr(_al_arw_rc, "_rewrite_test", None), "__code__", None)
+    except Exception:
+        _al_arw_rc = None
+    _pytest_imp_callers = set()
+    try:
+        import _pytest.pathlib as _al_pp_rc
+        for _pp_fn in ("_import_module_using_spec", "import_path"):
+            _pp_c = getattr(getattr(_al_pp_rc, _pp_fn, None), "__code__", None)
+            if _REAL_TYPE(_pp_c) is _REAL_CODE_TYPE:
+                _pytest_imp_callers.add(_pp_c)
     except Exception:
         pass
-    _TRUSTED_WS_EXEC_LOADER_CODES = frozenset(_ws_exec_loader_codes)
+    _PYTEST_IMPORT_CALLER_CODES = frozenset(_pytest_imp_callers)
+    _ALLOWED_SFL_KEYS = frozenset(("name", "path"))
+    _FORBIDDEN_ARW_INST_KEYS = frozenset((
+        "exec_module",
+        "find_spec",
+        "_should_rewrite",
+        "_early_rewrite_bailout",
+        "_get_cache_file",
+    ))
+    _COMPILED_WS_EXEC_FRAMES = {}
     _TRUSTED_LOADED_WS_CODE_IDS = set()
     _PINNED_WS_CODES = []
 
@@ -1384,11 +1444,178 @@ def _install_recorder_hook(
         | _unittest_assert_bridge
     )
 
-    def _is_trusted_ws_exec_loader(ccode):
-        cfn = _CODE_FILENAME_GET(ccode)
-        if _REAL_TYPE(cfn) is _REAL_STR and cfn.startswith("<frozen importlib._bootstrap"):
+    def _valid_sfl_instance_rc(ldr, expected_norm_rf):
+        if _REAL_SOURCE_FILE_LOADER_TYPE is None or _REAL_TYPE(ldr) is not _REAL_SOURCE_FILE_LOADER_TYPE:
+            return False
+        try:
+            ld = _REAL_OBJ_GETATTR(ldr, "__dict__")
+        except Exception:
+            return False
+        if _REAL_TYPE(ld) is not _REAL_DICT:
+            return False
+        for lk in ld:
+            if lk not in _ALLOWED_SFL_KEYS:
+                return False
+        lp = _REAL_DICT_GET(ld, "path", None)
+        if _REAL_TYPE(lp) is not _REAL_STR or not lp:
+            return False
+        try:
+            lrf = _REAL_OS_PATH_REALPATH(lp)
+        except Exception:
+            return False
+        return _is_within_workspace(lrf) and _REAL_OS_PATH_NORMCASE(lrf) == expected_norm_rf
+
+    def _valid_arw_instance_rc(arw_self):
+        if _ARW_HOOK_TYPE is None or _REAL_TYPE(arw_self) is not _ARW_HOOK_TYPE:
+            return False
+        try:
+            ad = _REAL_OBJ_GETATTR(arw_self, "__dict__")
+        except Exception:
+            return False
+        if _REAL_TYPE(ad) is not _REAL_DICT:
+            return False
+        for fk in _FORBIDDEN_ARW_INST_KEYS:
+            if fk in ad:
+                return False
+        return True
+
+    def _is_valid_ws_exec_caller_rc(parent_f):
+        if parent_f is None or _REAL_TYPE(parent_f) is not _REAL_FRAME_TYPE:
+            return False
+        pc = _FRAME_CODE_GET(parent_f)
+        if _BOOT_LOAD_UNLOCKED_CODE is not None and pc is _BOOT_LOAD_UNLOCKED_CODE:
+            gp = _FRAME_BACK_GET(parent_f)
+            return gp is not None and _BOOT_FIND_AND_LOAD_UNLOCKED_CODE is not None and _FRAME_CODE_GET(gp) is _BOOT_FIND_AND_LOAD_UNLOCKED_CODE
+        if _BOOT_EXEC_CODE is not None and pc is _BOOT_EXEC_CODE:
+            gp = _FRAME_BACK_GET(parent_f)
+            return gp is not None and _BOOT_RELOAD_CODE is not None and _FRAME_CODE_GET(gp) is _BOOT_RELOAD_CODE
+        if pc in _PYTEST_IMPORT_CALLER_CODES:
             return True
-        return ccode in _TRUSTED_WS_EXEC_LOADER_CODES
+        if _REAL_CALLINFO_TYPE is None and pc in direct_dispatcher_codes:
+            return True
+        return False
+
+    def _authentic_ws_compile_frame_rc(cf, raw_fn):
+        if cf is None or _REAL_TYPE(cf) is not _REAL_FRAME_TYPE:
+            return None
+        cc = _FRAME_CODE_GET(cf)
+        if _ARW_REWRITE_TEST_CODE is not None and cc is _ARW_REWRITE_TEST_CODE:
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _ARW_EXEC_MODULE_CODE:
+                return None
+            f1l = _FRAME_LOCALS_GET(f1)
+            if _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE:
+                return None
+            if not _valid_arw_instance_rc(_FRAME_LOCALS_GET_KEY(f1l, "self", None)):
+                return None
+            if not _is_valid_ws_exec_caller_rc(_FRAME_BACK_GET(f1)):
+                return None
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return None
+            fn_str, ok = _safe_path_str(_FRAME_LOCALS_GET_KEY(cfl, "fn", None))
+            if not ok or not fn_str or fn_str.startswith("<"):
+                return None
+            try:
+                rf = _REAL_OS_PATH_REALPATH(fn_str)
+            except Exception:
+                return None
+            if not _is_within_workspace(rf):
+                return None
+            return (_REAL_ID(f1), _REAL_OS_PATH_NORMCASE(rf))
+        if _BOOT_CWFR_CODE is not None and cc is _BOOT_CWFR_CODE:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return None
+            if _FRAME_LOCALS_GET_KEY(cfl, "f", None) is not _REAL_COMPILE:
+                return None
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _BOOT_SRC_TO_CODE:
+                return None
+            f2 = _FRAME_BACK_GET(f1)
+            if f2 is None or _FRAME_CODE_GET(f2) is not _BOOT_SRC_GET_CODE:
+                return None
+            f3 = _FRAME_BACK_GET(f2)
+            if f3 is None or _FRAME_CODE_GET(f3) is not _BOOT_SRC_EXEC_MODULE_CODE:
+                return None
+            f1l = _FRAME_LOCALS_GET(f1)
+            f2l = _FRAME_LOCALS_GET(f2)
+            f3l = _FRAME_LOCALS_GET(f3)
+            if (
+                _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE
+                or _REAL_TYPE(f2l) is not _FRAME_LOCALS_TYPE
+                or _REAL_TYPE(f3l) is not _FRAME_LOCALS_TYPE
+            ):
+                return None
+            ldr = _FRAME_LOCALS_GET_KEY(f3l, "self", None)
+            if _FRAME_LOCALS_GET_KEY(f1l, "self", None) is not ldr or _FRAME_LOCALS_GET_KEY(f2l, "self", None) is not ldr:
+                return None
+            fn_str = None
+            if _REAL_TYPE(raw_fn) is _REAL_STR:
+                fn_str = raw_fn
+            elif _REAL_TYPE(raw_fn) is _REAL_BYTES:
+                try:
+                    fn_str = _REAL_OS_FSDECODE(raw_fn)
+                except Exception:
+                    fn_str = None
+            if not fn_str or fn_str.startswith("<"):
+                return None
+            try:
+                rf = _REAL_OS_PATH_REALPATH(fn_str)
+            except Exception:
+                return None
+            if not _is_within_workspace(rf):
+                return None
+            norm_rf = _REAL_OS_PATH_NORMCASE(rf)
+            if not _valid_sfl_instance_rc(ldr, norm_rf):
+                return None
+            if not _is_valid_ws_exec_caller_rc(_FRAME_BACK_GET(f3)):
+                return None
+            return (_REAL_ID(f3), norm_rf)
+        return None
+
+    def _is_authentic_ws_exec_stack_rc(cf, co, norm_co_rf):
+        if cf is None or _REAL_TYPE(cf) is not _REAL_FRAME_TYPE:
+            return False
+        cc = _FRAME_CODE_GET(cf)
+        if _ARW_EXEC_MODULE_CODE is not None and cc is _ARW_EXEC_MODULE_CODE:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return False
+            if not _valid_arw_instance_rc(_FRAME_LOCALS_GET_KEY(cfl, "self", None)):
+                return False
+            if _FRAME_LOCALS_GET_KEY(cfl, "co", None) is not co:
+                return False
+            if _REAL_TYPE(_FRAME_LOCALS_GET_KEY(cfl, "module", None)) is not _REAL_MODULE_TYPE:
+                return False
+            if not _is_valid_ws_exec_caller_rc(_FRAME_BACK_GET(cf)):
+                return False
+            return _COMPILED_WS_EXEC_FRAMES.pop(_REAL_ID(cf), None) == norm_co_rf
+        if _BOOT_CWFR_CODE is not None and cc is _BOOT_CWFR_CODE:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return False
+            if _FRAME_LOCALS_GET_KEY(cfl, "f", None) is not _REAL_EXEC:
+                return False
+            c_args = _FRAME_LOCALS_GET_KEY(cfl, "args", None)
+            if _REAL_TYPE(c_args) is not _REAL_TUPLE or _REAL_LEN(c_args) < 1 or c_args[0] is not co:
+                return False
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _BOOT_SRC_EXEC_MODULE_CODE:
+                return False
+            f1l = _FRAME_LOCALS_GET(f1)
+            if _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE:
+                return False
+            if not _valid_sfl_instance_rc(_FRAME_LOCALS_GET_KEY(f1l, "self", None), norm_co_rf):
+                return False
+            if _FRAME_LOCALS_GET_KEY(f1l, "code", None) is not co:
+                return False
+            if _REAL_TYPE(_FRAME_LOCALS_GET_KEY(f1l, "module", None)) is not _REAL_MODULE_TYPE:
+                return False
+            if not _is_valid_ws_exec_caller_rc(_FRAME_BACK_GET(f1)):
+                return False
+            return _COMPILED_WS_EXEC_FRAMES.pop(_REAL_ID(f1), None) == norm_co_rf
+        return False
 
     def _pin_ws_code_tree(co):
         stack_c = [co]
@@ -1486,14 +1713,24 @@ def _install_recorder_hook(
                     try:
                         cur_f = _REAL_GETFRAME(1)
                         caller_f = _FRAME_BACK_GET(cur_f) if cur_f is not None else None
-                        gcaller_f = _FRAME_BACK_GET(caller_f) if caller_f is not None else None
-                        if (
-                            caller_f is not None
-                            and gcaller_f is not None
-                            and _FRAME_CODE_GET(caller_f) in _CTX_EXIT_CODES
-                            and _FRAME_CODE_GET(gcaller_f) is rec[4][-1]
-                        ):
-                            is_ctx_prop = True
+                        if caller_f is not None and _FRAME_CODE_GET(caller_f) in _CTX_EXIT_CODES:
+                            cfl = _FRAME_LOCALS_GET(caller_f)
+                            if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE and _FRAME_LOCALS_GET_KEY(cfl, "value", None) is exc:
+                                anc = _FRAME_BACK_GET(caller_f)
+                                hops = 0
+                                while anc is not None and hops < 32 and _FRAME_CODE_GET(anc) in _EXIT_STACK_CODES:
+                                    anc_fl = _FRAME_LOCALS_GET(anc)
+                                    if _REAL_TYPE(anc_fl) is not _FRAME_LOCALS_TYPE:
+                                        anc = None
+                                        break
+                                    ed = _FRAME_LOCALS_GET_KEY(anc_fl, "exc_details", None)
+                                    if _REAL_TYPE(ed) is not _REAL_TUPLE or _REAL_LEN(ed) < 2 or ed[1] is not exc:
+                                        anc = None
+                                        break
+                                    anc = _FRAME_BACK_GET(anc)
+                                    hops += 1
+                                if anc is not None and _FRAME_CODE_GET(anc) is rec[4][-1]:
+                                    is_ctx_prop = True
                     except Exception:
                         is_ctx_prop = False
                     if is_ctx_prop:
@@ -1663,6 +1900,31 @@ def _install_recorder_hook(
     _PRE312_TRACE_SHIM_CODE = _PRE312_TRACE_SHIM.__code__
     del _pre312_trace_proto
 
+    def _is_pre312_ctx_exit_prop(frame, eid, ev, tb):
+        if not _CTX_EXIT_CODES:
+            return False
+        caller_f = _FRAME_BACK_GET(frame)
+        if caller_f is None or _FRAME_CODE_GET(caller_f) not in _CTX_EXIT_CODES:
+            return False
+        cfl = _FRAME_LOCALS_GET(caller_f)
+        if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE or _FRAME_LOCALS_GET_KEY(cfl, "value", None) is not ev:
+            return False
+        anc = _FRAME_BACK_GET(caller_f)
+        hops = 0
+        while anc is not None and hops < 32 and _FRAME_CODE_GET(anc) in _EXIT_STACK_CODES:
+            anc_fl = _FRAME_LOCALS_GET(anc)
+            if _REAL_TYPE(anc_fl) is not _FRAME_LOCALS_TYPE:
+                return False
+            ed = _FRAME_LOCALS_GET_KEY(anc_fl, "exc_details", None)
+            if _REAL_TYPE(ed) is not _REAL_TUPLE or _REAL_LEN(ed) < 2 or ed[1] is not ev:
+                return False
+            anc = _FRAME_BACK_GET(anc)
+            hops += 1
+        if anc is None:
+            return False
+        anc_entry = _REAL_DICT_GET(_PRE312_UNWIND_BY_FRAME, _REAL_ID(anc), None)
+        return anc_entry is not None and anc_entry[0] == eid and _TB_NEXT_GET(tb) is anc_entry[1]
+
     def _handle_pre312_exception(frame, et, ev, tb):
         fid = _REAL_ID(frame)
         if _is_tracked_exc(ev):
@@ -1694,7 +1956,11 @@ def _install_recorder_hook(
                 else:
                     prev_tb = rec[4]
                     fc = _FRAME_CODE_GET(frame)
-                    if (
+                    if _is_pre312_ctx_exit_prop(frame, eid, ev, tb):
+                        _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                    elif fc in _CTX_EXIT_CODES or fc in _EXIT_STACK_CODES:
+                        _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                    elif (
                         _TB_NEXT_GET(tb) is prev_tb
                         or fc in _TRUSTED_RUNNER_UNWIND_CODES
                         or fc in _UNITTEST_ASYNC_LOOP_RUNNER_CODES
@@ -1704,6 +1970,8 @@ def _install_recorder_hook(
                     else:
                         rec[1] = "tainted"
         else:
+            if et is _REAL_STOP_ITERATION and tb is None:
+                return
             prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
             if prev is not None:
                 prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
@@ -2192,6 +2460,56 @@ def _install_recorder_hook(
         [("Runner", ("run", "_on_sigint"))],
     )
     _snap_module(
+        "contextlib",
+        ("_GeneratorContextManager", "_AsyncGeneratorContextManager", "ExitStack", "AsyncExitStack"),
+        [
+            ("_GeneratorContextManager", ("__exit__",)),
+            ("_AsyncGeneratorContextManager", ("__aexit__",)),
+            ("ExitStack", ("__exit__",)),
+            ("AsyncExitStack", ("__aexit__",)),
+        ],
+    )
+    try:
+        _ibe_dict = _REAL_OBJ_GETATTR(_al_ibe_rc, "__dict__")
+        if _REAL_TYPE(_ibe_dict) is _REAL_DICT:
+            _ibe_dict["compile"] = _REAL_COMPILE
+            _ibe_dict["exec"] = _REAL_EXEC
+    except Exception:
+        pass
+    if _al_arw_rc is not None:
+        try:
+            _arw_dict = _REAL_OBJ_GETATTR(_al_arw_rc, "__dict__")
+            if _REAL_TYPE(_arw_dict) is _REAL_DICT:
+                _arw_dict["compile"] = _REAL_COMPILE
+                _arw_dict["exec"] = _REAL_EXEC
+        except Exception:
+            pass
+    _snap_module(
+        "importlib",
+        ("reload",),
+        [],
+    )
+    _snap_module(
+        "importlib._bootstrap",
+        ("_call_with_frames_removed", "_load_unlocked", "_find_and_load_unlocked", "_exec"),
+        [],
+    )
+    _snap_module(
+        "importlib._bootstrap_external",
+        ("_compile_bytecode", "_io", "SourceFileLoader", "SourceLoader", "FileLoader", "compile", "exec"),
+        [("SourceFileLoader", ("exec_module", "get_code", "source_to_code", "get_data", "get_filename", "path_stats"))],
+    )
+    _snap_module(
+        "_pytest.assertion.rewrite",
+        ("AssertionRewritingHook", "_rewrite_test", "_read_pyc", "compile", "exec"),
+        [("AssertionRewritingHook", ("exec_module", "find_spec"))],
+    )
+    _snap_module(
+        "_pytest.pathlib",
+        ("import_path", "_import_module_using_spec"),
+        [],
+    )
+    _snap_module(
         "signal",
         ("signal", "getsignal", "raise_signal", "pthread_kill", "pthread_sigmask", "alarm", "setitimer"),
         [],
@@ -2206,6 +2524,9 @@ def _install_recorder_hook(
     # and snapshot ALL of their module globals for integrity verification.
     for _fmod_name in (
         "gc",
+        "contextlib",
+        "importlib._bootstrap",
+        "importlib._bootstrap_external",
         "pluggy._callers",
         "pluggy._execution",
         "pluggy._result",
@@ -2221,6 +2542,8 @@ def _install_recorder_hook(
         "_pytest.subtests",
         "_pytest.raises",
         "_pytest.python_api",
+        "_pytest.assertion.rewrite",
+        "_pytest.pathlib",
         "unittest.case",
         "unittest.async_case",
         "unittest._log",
@@ -3523,6 +3846,21 @@ def _install_recorder_hook(
         return (True, "subtest_call", ancestor_call_item)
 
     def _recorder_hook(event, args):
+        if event == "compile":
+            try:
+                cf = _REAL_GETFRAME(1)
+                raw_fn = args[1] if _REAL_LEN(args) > 1 else None
+                res_c = _authentic_ws_compile_frame_rc(cf, raw_fn)
+                if res_c is not None:
+                    if _REAL_LEN(_COMPILED_WS_EXEC_FRAMES) >= 1024:
+                        try:
+                            _COMPILED_WS_EXEC_FRAMES.pop(next(iter(_COMPILED_WS_EXEC_FRAMES)), None)
+                        except Exception:
+                            _COMPILED_WS_EXEC_FRAMES.clear()
+                    _COMPILED_WS_EXEC_FRAMES[res_c[0]] = res_c[1]
+            except BaseException:
+                pass
+            return
         if event == "exec":
             try:
                 if args and _REAL_TYPE(args[0]) is _REAL_CODE_TYPE:
@@ -3535,8 +3873,7 @@ def _install_recorder_hook(
                             rf = ""
                         if _is_within_workspace(rf):
                             cf = _REAL_GETFRAME(1)
-                            ccode = _FRAME_CODE_GET(cf) if cf is not None else None
-                            if ccode is not None and _is_trusted_ws_exec_loader(ccode):
+                            if _is_authentic_ws_exec_stack_rc(cf, co, _REAL_OS_PATH_NORMCASE(rf)):
                                 _pin_ws_code_tree(co)
             except BaseException:
                 pass
@@ -3628,10 +3965,15 @@ def _install_guard_hook(
     direct_fd,
     trusted_framework_dirs,
     settrace_allowed_code_box=None,
+    mock_loader_caller_codes=frozenset(),
 ):
     import builtins as _al_builtins
+    import importlib as _al_imp_g
+    import importlib._bootstrap as _al_ib_g
+    import importlib._bootstrap_external as _al_ibe_g
     import operator as _al_operator
     import os as _al_os
+    import pathlib as _al_pathlib_g
     import posixpath as _al_posixpath
     import signal as _al_signal
     import sys as _al_sys
@@ -3642,17 +3984,39 @@ def _install_guard_hook(
 
     _REAL_TYPE = _al_builtins.type
     _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
+    _REAL_OBJ_GETATTR = _al_builtins.object.__getattribute__
     _REAL_INT = _al_builtins.int
     _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_STR = _al_builtins.str
     _REAL_BYTES = _al_builtins.bytes
+    _REAL_DICT = _al_builtins.dict
+    _REAL_DICT_GET = _REAL_DICT.get
+    _REAL_TUPLE = _al_builtins.tuple
+    _REAL_ID = _al_builtins.id
     _REAL_LEN = _al_builtins.len
+    _REAL_COMPILE_G = _al_builtins.compile
+    _REAL_EXEC_G = _al_builtins.exec
     _REAL_CODE_TYPE = _al_types.CodeType
     _REAL_FRAME_TYPE = _al_types.FrameType
+    _REAL_MODULE_TYPE = _al_types.ModuleType
+    _CODE_FILENAME_GET = _REAL_CODE_TYPE.co_filename.__get__
     _FRAME_CODE_GET = _REAL_FRAME_TYPE.f_code.__get__
+    _FRAME_BACK_GET = _REAL_FRAME_TYPE.f_back.__get__
     _FRAME_LOCALS_GET = _REAL_FRAME_TYPE.f_locals.__get__
     _FRAME_LOCALS_TYPE = _REAL_TYPE(_al_sys._getframe(0).f_locals)
     _FRAME_LOCALS_GET_KEY = _FRAME_LOCALS_TYPE.get
+    _REAL_PATH_TYPES_G = frozenset(
+        t
+        for t in (
+            getattr(_al_pathlib_g, "Path", None),
+            getattr(_al_pathlib_g, "PurePath", None),
+            getattr(_al_pathlib_g, "PosixPath", None),
+            getattr(_al_pathlib_g, "WindowsPath", None),
+            getattr(_al_pathlib_g, "PurePosixPath", None),
+            getattr(_al_pathlib_g, "PureWindowsPath", None),
+        )
+        if t is not None
+    )
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_GET_IDENT = _al_threading.get_ident
     _REAL_OPERATOR_INDEX = _al_operator.index
@@ -3981,24 +4345,52 @@ def _install_guard_hook(
         "os.mkdir",
         "os.rmdir",
     ))
-    _trusted_compile_codes = set()
-    _trusted_exec_codes = set()
-    _ast_parse_codes = set()
+    _BOOT_CWFR_CODE_G = getattr(getattr(_al_ib_g, "_call_with_frames_removed", None), "__code__", None)
+    _BOOT_LOAD_UNLOCKED_CODE_G = getattr(getattr(_al_ib_g, "_load_unlocked", None), "__code__", None)
+    _BOOT_FIND_AND_LOAD_UNLOCKED_CODE_G = getattr(getattr(_al_ib_g, "_find_and_load_unlocked", None), "__code__", None)
+    _BOOT_EXEC_CODE_G = getattr(getattr(_al_ib_g, "_exec", None), "__code__", None)
+    _BOOT_RELOAD_CODE_G = getattr(getattr(_al_imp_g, "reload", None), "__code__", None)
+    _REAL_SOURCE_FILE_LOADER_TYPE_G = getattr(_al_ibe_g, "SourceFileLoader", None)
+    _BOOT_SRC_EXEC_MODULE_CODE_G = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE_G, "exec_module", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE_G is not None
+        else None
+    )
+    _BOOT_SRC_GET_CODE_G = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE_G, "get_code", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE_G is not None
+        else None
+    )
+    _BOOT_SRC_TO_CODE_G = (
+        getattr(getattr(_REAL_SOURCE_FILE_LOADER_TYPE_G, "source_to_code", None), "__code__", None)
+        if _REAL_SOURCE_FILE_LOADER_TYPE_G is not None
+        else None
+    )
+    _BOOT_COMPILE_BYTECODE_CODE_G = getattr(getattr(_al_ibe_g, "_compile_bytecode", None), "__code__", None)
+    _ARW_HOOK_TYPE_G = None
+    _ARW_EXEC_MODULE_CODE_G = None
+    _ARW_REWRITE_TEST_CODE_G = None
+    _ARW_READ_PYC_CODE_G = None
     try:
         import _pytest.assertion.rewrite as _al_arw_g
-        for _fn_n in ("_rewrite_test", "_read_pyc"):
-            _fn_o = getattr(_al_arw_g, _fn_n, None)
-            _fc_o = getattr(_fn_o, "__code__", None)
-            if _REAL_TYPE(_fc_o) is _REAL_CODE_TYPE:
-                _trusted_compile_codes.add(_fc_o)
-        _arw_h = getattr(_al_arw_g, "AssertionRewritingHook", None)
-        if _arw_h is not None:
-            _em_c = getattr(getattr(_arw_h, "exec_module", None), "__code__", None)
-            if _REAL_TYPE(_em_c) is _REAL_CODE_TYPE:
-                _trusted_exec_codes.add(_em_c)
-                _trusted_compile_codes.add(_em_c)
+        _ARW_HOOK_TYPE_G = getattr(_al_arw_g, "AssertionRewritingHook", None)
+        if _ARW_HOOK_TYPE_G is not None:
+            _ARW_EXEC_MODULE_CODE_G = getattr(getattr(_ARW_HOOK_TYPE_G, "exec_module", None), "__code__", None)
+        _ARW_REWRITE_TEST_CODE_G = getattr(getattr(_al_arw_g, "_rewrite_test", None), "__code__", None)
+        _ARW_READ_PYC_CODE_G = getattr(getattr(_al_arw_g, "_read_pyc", None), "__code__", None)
     except Exception:
         pass
+    _pytest_imp_callers_g = set()
+    try:
+        import _pytest.pathlib as _al_pp_g
+        for _pp_fn in ("_import_module_using_spec", "import_path"):
+            _pp_c = getattr(getattr(_al_pp_g, _pp_fn, None), "__code__", None)
+            if _REAL_TYPE(_pp_c) is _REAL_CODE_TYPE:
+                _pytest_imp_callers_g.add(_pp_c)
+    except Exception:
+        pass
+    _PYTEST_IMPORT_CALLER_CODES_G = frozenset(_pytest_imp_callers_g)
+    _ast_parse_codes = set()
     try:
         import ast as _al_ast_g
         _ap_c = getattr(getattr(_al_ast_g, "parse", None), "__code__", None)
@@ -4006,20 +4398,31 @@ def _install_guard_hook(
             _ast_parse_codes.add(_ap_c)
     except Exception:
         pass
+    _ALLOWED_SFL_KEYS_G = frozenset(("name", "path"))
+    _FORBIDDEN_ARW_INST_KEYS_G = frozenset((
+        "exec_module",
+        "find_spec",
+        "_should_rewrite",
+        "_early_rewrite_bailout",
+        "_get_cache_file",
+    ))
+    _compiled_ws_exec_frames_g = {}
 
-    def _is_trusted_importlib_code(code_obj):
-        if _REAL_TYPE(code_obj) is not _REAL_CODE_TYPE:
-            return False
-        fn = code_obj.co_filename
-        return _REAL_TYPE(fn) is _REAL_STR and fn.startswith("<frozen importlib._bootstrap")
+    def _safe_path_str_g(raw_fn):
+        if raw_fn is None:
+            return None
+        rt = _REAL_TYPE(raw_fn)
+        if rt is _REAL_STR:
+            return raw_fn
+        if rt is _REAL_BYTES or rt in _REAL_PATH_TYPES_G:
+            try:
+                return _REAL_OS_FSDECODE(raw_fn)
+            except Exception:
+                return None
+        return None
 
     def _is_workspace_filename_arg(raw_fn):
-        if raw_fn is None:
-            return False
-        try:
-            s = _REAL_OS_FSDECODE(raw_fn)
-        except Exception:
-            return False
+        s = _safe_path_str_g(raw_fn)
         if not s or s.startswith("<"):
             return False
         try:
@@ -4027,6 +4430,182 @@ def _install_guard_hook(
         except Exception:
             rf = s
         return _is_within_ws(rf)
+
+    def _valid_sfl_instance_g(ldr, expected_norm_rf):
+        if _REAL_SOURCE_FILE_LOADER_TYPE_G is None or _REAL_TYPE(ldr) is not _REAL_SOURCE_FILE_LOADER_TYPE_G:
+            return False
+        try:
+            ld = _REAL_OBJ_GETATTR(ldr, "__dict__")
+        except Exception:
+            return False
+        if _REAL_TYPE(ld) is not _REAL_DICT:
+            return False
+        for lk in ld:
+            if lk not in _ALLOWED_SFL_KEYS_G:
+                return False
+        lp = _REAL_DICT_GET(ld, "path", None)
+        if _REAL_TYPE(lp) is not _REAL_STR or not lp:
+            return False
+        try:
+            lrf = _REAL_OS_PATH_REALPATH(lp)
+        except Exception:
+            return False
+        return _is_within_ws(lrf) and _REAL_OS_PATH_NORMCASE(lrf) == expected_norm_rf
+
+    def _valid_arw_instance_g(arw_self):
+        if _ARW_HOOK_TYPE_G is None or _REAL_TYPE(arw_self) is not _ARW_HOOK_TYPE_G:
+            return False
+        try:
+            ad = _REAL_OBJ_GETATTR(arw_self, "__dict__")
+        except Exception:
+            return False
+        if _REAL_TYPE(ad) is not _REAL_DICT:
+            return False
+        for fk in _FORBIDDEN_ARW_INST_KEYS_G:
+            if fk in ad:
+                return False
+        return True
+
+    def _is_valid_ws_exec_caller_g(parent_f):
+        if parent_f is None or _REAL_TYPE(parent_f) is not _REAL_FRAME_TYPE:
+            return False
+        pc = _FRAME_CODE_GET(parent_f)
+        if _BOOT_LOAD_UNLOCKED_CODE_G is not None and pc is _BOOT_LOAD_UNLOCKED_CODE_G:
+            gp = _FRAME_BACK_GET(parent_f)
+            return gp is not None and _BOOT_FIND_AND_LOAD_UNLOCKED_CODE_G is not None and _FRAME_CODE_GET(gp) is _BOOT_FIND_AND_LOAD_UNLOCKED_CODE_G
+        if _BOOT_EXEC_CODE_G is not None and pc is _BOOT_EXEC_CODE_G:
+            gp = _FRAME_BACK_GET(parent_f)
+            return gp is not None and _BOOT_RELOAD_CODE_G is not None and _FRAME_CODE_GET(gp) is _BOOT_RELOAD_CODE_G
+        if pc in _PYTEST_IMPORT_CALLER_CODES_G:
+            return True
+        if mock_loader_caller_codes and pc in mock_loader_caller_codes:
+            return True
+        return False
+
+    def _authentic_ws_compile_frame_g(cf, raw_fn):
+        if cf is None or _REAL_TYPE(cf) is not _REAL_FRAME_TYPE:
+            return None
+        cc = _FRAME_CODE_GET(cf)
+        if _ARW_REWRITE_TEST_CODE_G is not None and cc is _ARW_REWRITE_TEST_CODE_G:
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _ARW_EXEC_MODULE_CODE_G:
+                return None
+            f1l = _FRAME_LOCALS_GET(f1)
+            if _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE:
+                return None
+            if not _valid_arw_instance_g(_FRAME_LOCALS_GET_KEY(f1l, "self", None)):
+                return None
+            if not _is_valid_ws_exec_caller_g(_FRAME_BACK_GET(f1)):
+                return None
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return None
+            fn_str = _safe_path_str_g(_FRAME_LOCALS_GET_KEY(cfl, "fn", None))
+            if not fn_str or fn_str.startswith("<"):
+                return None
+            try:
+                rf = _REAL_OS_PATH_REALPATH(fn_str)
+            except Exception:
+                return None
+            if not _is_within_ws(rf):
+                return None
+            return (_REAL_ID(f1), _REAL_OS_PATH_NORMCASE(rf))
+        if _BOOT_CWFR_CODE_G is not None and cc is _BOOT_CWFR_CODE_G:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return None
+            if _FRAME_LOCALS_GET_KEY(cfl, "f", None) is not _REAL_COMPILE_G:
+                return None
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _BOOT_SRC_TO_CODE_G:
+                return None
+            f2 = _FRAME_BACK_GET(f1)
+            if f2 is None or _FRAME_CODE_GET(f2) is not _BOOT_SRC_GET_CODE_G:
+                return None
+            f3 = _FRAME_BACK_GET(f2)
+            if f3 is None or _FRAME_CODE_GET(f3) is not _BOOT_SRC_EXEC_MODULE_CODE_G:
+                return None
+            f1l = _FRAME_LOCALS_GET(f1)
+            f2l = _FRAME_LOCALS_GET(f2)
+            f3l = _FRAME_LOCALS_GET(f3)
+            if (
+                _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE
+                or _REAL_TYPE(f2l) is not _FRAME_LOCALS_TYPE
+                or _REAL_TYPE(f3l) is not _FRAME_LOCALS_TYPE
+            ):
+                return None
+            ldr = _FRAME_LOCALS_GET_KEY(f3l, "self", None)
+            if _FRAME_LOCALS_GET_KEY(f1l, "self", None) is not ldr or _FRAME_LOCALS_GET_KEY(f2l, "self", None) is not ldr:
+                return None
+            fn_str = _safe_path_str_g(raw_fn)
+            if not fn_str or fn_str.startswith("<"):
+                return None
+            try:
+                rf = _REAL_OS_PATH_REALPATH(fn_str)
+            except Exception:
+                return None
+            if not _is_within_ws(rf):
+                return None
+            norm_rf = _REAL_OS_PATH_NORMCASE(rf)
+            if not _valid_sfl_instance_g(ldr, norm_rf):
+                return None
+            if not _is_valid_ws_exec_caller_g(_FRAME_BACK_GET(f3)):
+                return None
+            return (_REAL_ID(f3), norm_rf)
+        return None
+
+    def _is_authentic_ws_exec_stack_g(cf, co):
+        if cf is None or _REAL_TYPE(cf) is not _REAL_FRAME_TYPE:
+            return False
+        co_fn = _CODE_FILENAME_GET(co)
+        if _REAL_TYPE(co_fn) is not _REAL_STR or not co_fn or co_fn.startswith("<"):
+            return False
+        try:
+            co_rf = _REAL_OS_PATH_REALPATH(co_fn)
+        except Exception:
+            return False
+        if not _is_within_ws(co_rf):
+            return False
+        norm_co_rf = _REAL_OS_PATH_NORMCASE(co_rf)
+        cc = _FRAME_CODE_GET(cf)
+        if _ARW_EXEC_MODULE_CODE_G is not None and cc is _ARW_EXEC_MODULE_CODE_G:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return False
+            if not _valid_arw_instance_g(_FRAME_LOCALS_GET_KEY(cfl, "self", None)):
+                return False
+            if _FRAME_LOCALS_GET_KEY(cfl, "co", None) is not co:
+                return False
+            if _REAL_TYPE(_FRAME_LOCALS_GET_KEY(cfl, "module", None)) is not _REAL_MODULE_TYPE:
+                return False
+            if not _is_valid_ws_exec_caller_g(_FRAME_BACK_GET(cf)):
+                return False
+            return _compiled_ws_exec_frames_g.pop(_REAL_ID(cf), None) == norm_co_rf
+        if _BOOT_CWFR_CODE_G is not None and cc is _BOOT_CWFR_CODE_G:
+            cfl = _FRAME_LOCALS_GET(cf)
+            if _REAL_TYPE(cfl) is not _FRAME_LOCALS_TYPE:
+                return False
+            if _FRAME_LOCALS_GET_KEY(cfl, "f", None) is not _REAL_EXEC_G:
+                return False
+            c_args = _FRAME_LOCALS_GET_KEY(cfl, "args", None)
+            if _REAL_TYPE(c_args) is not _REAL_TUPLE or _REAL_LEN(c_args) < 1 or c_args[0] is not co:
+                return False
+            f1 = _FRAME_BACK_GET(cf)
+            if f1 is None or _FRAME_CODE_GET(f1) is not _BOOT_SRC_EXEC_MODULE_CODE_G:
+                return False
+            f1l = _FRAME_LOCALS_GET(f1)
+            if _REAL_TYPE(f1l) is not _FRAME_LOCALS_TYPE:
+                return False
+            if not _valid_sfl_instance_g(_FRAME_LOCALS_GET_KEY(f1l, "self", None), norm_co_rf):
+                return False
+            if _FRAME_LOCALS_GET_KEY(f1l, "code", None) is not co:
+                return False
+            if _REAL_TYPE(_FRAME_LOCALS_GET_KEY(f1l, "module", None)) is not _REAL_MODULE_TYPE:
+                return False
+            if not _is_valid_ws_exec_caller_g(_FRAME_BACK_GET(f1)):
+                return False
+            return _compiled_ws_exec_frames_g.pop(_REAL_ID(f1), None) == norm_co_rf
+        return False
 
     _GUARDED_EVENTS = (
         _UNCONDITIONAL_DENY_EVENTS
@@ -4039,6 +4618,8 @@ def _install_guard_hook(
             "compile",
             "exec",
             "code.__new__",
+            "marshal.loads",
+            "marshal.load",
             "sys._getframe",
             "sys.settrace",
             "os.kill",
@@ -4177,21 +4758,37 @@ def _install_guard_hook(
                     caller = _REAL_GETFRAME(1)
                 finally:
                     _getframe_tids.discard(tid)
-                ccode = caller.f_code if caller is not None else None
-                cfile = ccode.co_filename if ccode is not None else ""
+                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
                 if _is_untrusted_file(cfile):
                     raise PermissionError("assertledger: dynamic compile/eval/exec denied from workspace code")
-                target_fn = args[1] if len(args) > 1 else None
+                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(caller)
+                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                        outer_cw = _FRAME_BACK_GET(outer_cw)
+                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                        raise PermissionError("assertledger: dynamic compile via importlib._bootstrap denied")
+                target_fn = args[1] if _REAL_LEN(args) > 1 else None
+                auth_c = _authentic_ws_compile_frame_g(caller, target_fn)
+                if auth_c is not None:
+                    if _REAL_LEN(_compiled_ws_exec_frames_g) >= 1024:
+                        try:
+                            _compiled_ws_exec_frames_g.pop(next(iter(_compiled_ws_exec_frames_g)), None)
+                        except Exception:
+                            _compiled_ws_exec_frames_g.clear()
+                    _compiled_ws_exec_frames_g[auth_c[0]] = auth_c[1]
+                    return
                 if _is_workspace_filename_arg(target_fn):
-                    allowed = _is_trusted_importlib_code(ccode) or (ccode in _trusted_compile_codes)
-                    if not allowed and ccode in _ast_parse_codes and caller is not None:
-                        outer_f = caller.f_back
-                        outer_c = outer_f.f_code if outer_f is not None else None
-                        outer_fn = outer_c.co_filename if outer_c is not None else ""
+                    allowed = False
+                    if ccode in _ast_parse_codes and caller is not None:
+                        outer_f = _FRAME_BACK_GET(caller)
+                        outer_c = _FRAME_CODE_GET(outer_f) if outer_f is not None else None
+                        outer_fn = _CODE_FILENAME_GET(outer_c) if outer_c is not None else ""
                         allowed = (
-                            _is_trusted_importlib_code(outer_c)
-                            or (outer_c in _trusted_compile_codes)
-                            or (not _is_untrusted_file(outer_fn))
+                            outer_c is not None
+                            and outer_c is not _BOOT_CWFR_CODE_G
+                            and not _is_untrusted_file(outer_fn)
                         )
                     if not allowed:
                         raise PermissionError("assertledger: dynamic compile targeting workspace filename denied")
@@ -4202,14 +4799,39 @@ def _install_guard_hook(
                     caller = _REAL_GETFRAME(1)
                 finally:
                     _getframe_tids.discard(tid)
-                ccode = caller.f_code if caller is not None else None
-                cfile = ccode.co_filename if ccode is not None else ""
+                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
                 if _is_untrusted_file(cfile):
                     raise PermissionError("assertledger: dynamic exec denied from workspace code")
+                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(caller)
+                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                        outer_cw = _FRAME_BACK_GET(outer_cw)
+                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                        raise PermissionError("assertledger: dynamic exec via importlib._bootstrap denied")
                 co = args[0] if args else None
-                if _REAL_TYPE(co) is _REAL_CODE_TYPE and _is_workspace_filename_arg(co.co_filename):
-                    if not (_is_trusted_importlib_code(ccode) or ccode in _trusted_exec_codes):
+                if _REAL_TYPE(co) is _REAL_CODE_TYPE and _is_workspace_filename_arg(_CODE_FILENAME_GET(co)):
+                    if not _is_authentic_ws_exec_stack_g(caller, co):
                         raise PermissionError("assertledger: dynamic exec targeting workspace filename denied")
+                return
+            if event in ("marshal.loads", "marshal.load"):
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
+                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+                if _BOOT_COMPILE_BYTECODE_CODE_G is not None and ccode is _BOOT_COMPILE_BYTECODE_CODE_G:
+                    cfl = _FRAME_LOCALS_GET(caller)
+                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                        if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source_path", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "bytecode_path", None)):
+                            raise PermissionError("assertledger: workspace bytecode unmarshaling denied")
+                elif _ARW_READ_PYC_CODE_G is not None and ccode is _ARW_READ_PYC_CODE_G:
+                    cfl = _FRAME_LOCALS_GET(caller)
+                    if _REAL_TYPE(cfl) is _FRAME_LOCALS_TYPE:
+                        if _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "source", None)) or _is_workspace_filename_arg(_FRAME_LOCALS_GET_KEY(cfl, "pyc", None)):
+                            raise PermissionError("assertledger: workspace pyc unmarshaling denied")
                 return
             if event == "code.__new__":
                 _getframe_tids.add(tid)
@@ -4217,9 +4839,17 @@ def _install_guard_hook(
                     caller = _REAL_GETFRAME(1)
                 finally:
                     _getframe_tids.discard(tid)
-                cfile = caller.f_code.co_filename if caller is not None else ""
+                ccode = _FRAME_CODE_GET(caller) if caller is not None else None
+                cfile = _CODE_FILENAME_GET(ccode) if ccode is not None else ""
                 if _is_untrusted_file(cfile):
                     raise PermissionError("assertledger: dynamic code object construction denied from workspace code")
+                if _BOOT_CWFR_CODE_G is not None and ccode is _BOOT_CWFR_CODE_G:
+                    outer_cw = _FRAME_BACK_GET(caller)
+                    while outer_cw is not None and _FRAME_CODE_GET(outer_cw) is _BOOT_CWFR_CODE_G:
+                        outer_cw = _FRAME_BACK_GET(outer_cw)
+                    outer_fn_cw = _CODE_FILENAME_GET(_FRAME_CODE_GET(outer_cw)) if outer_cw is not None else ""
+                    if outer_cw is None or _is_untrusted_file(outer_fn_cw):
+                        raise PermissionError("assertledger: dynamic code object construction via importlib._bootstrap denied")
                 return
             if event == "sys._getframe":
                 _getframe_tids.add(tid)
@@ -4405,6 +5035,7 @@ def _bootstrap():
     _assert_not_ws_mod(_al_os, "os")
     import _hashlib as _al_c_hashlib
     import _json as _al_c_json
+    import ast as _al_pre_ast
     import atexit as _al_pre_atexit
     import builtins as _al_pre_builtins
     import contextlib as _al_pre_contextlib
@@ -4412,7 +5043,11 @@ def _bootstrap():
     import gc as _al_pre_gc
     import hashlib as _al_pre_hashlib
     import hmac as _al_pre_hmac
+    import importlib as _al_pre_importlib
+    import importlib._bootstrap as _al_pre_ib
+    import importlib._bootstrap_external as _al_pre_ibe
     import json as _al_pre_json
+    import marshal as _al_pre_marshal
     import opcode as _al_pre_opcode
     import operator as _al_pre_operator
     import pathlib as _al_pre_pathlib
@@ -4429,6 +5064,7 @@ def _bootstrap():
     for _pre_name, _pre_obj in (
         ("_hashlib", _al_c_hashlib),
         ("_json", _al_c_json),
+        ("ast", _al_pre_ast),
         ("atexit", _al_pre_atexit),
         ("builtins", _al_pre_builtins),
         ("contextlib", _al_pre_contextlib),
@@ -4436,7 +5072,11 @@ def _bootstrap():
         ("gc", _al_pre_gc),
         ("hashlib", _al_pre_hashlib),
         ("hmac", _al_pre_hmac),
+        ("importlib", _al_pre_importlib),
+        ("importlib._bootstrap", _al_pre_ib),
+        ("importlib._bootstrap_external", _al_pre_ibe),
         ("json", _al_pre_json),
+        ("marshal", _al_pre_marshal),
         ("opcode", _al_pre_opcode),
         ("operator", _al_pre_operator),
         ("pathlib", _al_pre_pathlib),
@@ -5037,6 +5677,13 @@ def _bootstrap():
         frozenset(collect_ancestor_codes),
     )
     _install_sigunshield()
+    _mock_loader_caller_codes = frozenset()
+    try:
+        import _pytest.runner as _al_pr_chk
+        if getattr(_al_pr_chk, "CallInfo", None) is None:
+            _mock_loader_caller_codes = frozenset(direct_dispatcher_codes)
+    except Exception:
+        _mock_loader_caller_codes = frozenset(direct_dispatcher_codes)
     _install_guard_hook(
         workspace_root,
         plugin_file,
@@ -5045,6 +5692,7 @@ def _bootstrap():
         direct_out_fd,
         tuple(trusted_framework_dirs),
         settrace_allowed_code_box,
+        _mock_loader_caller_codes,
     )
     ipc_key = None
     res_fd = None
@@ -8888,6 +9536,217 @@ if __name__ == "__main__":
                 res.diagnostic
             );
             assert!(res.attributed);
+        }
+
+        // 56. Forged marshal-unmarshaled CodeType executed via `importlib._bootstrap._call_with_frames_removed`,
+        //     monkeypatched `SourceFileLoader` instance (`ldr.get_code = ...`), or `types.FunctionType`
+        //     targeting an unexecuted `assert True` line MUST fail closed (neither executed nor pinned
+        //     into `_TRUSTED_LOADED_WS_CODE_IDS`).
+        {
+            let ws = root.join("forged-importlib-exec");
+            let run_dir = root.join("forged-importlib-exec-run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let cand_path = ws.join("tests/test_forged_cwfr.py");
+            let cand_src = concat!(
+                "from src.exploit import run_forged\n",
+                "def test_forged_cwfr():\n",
+                "    if False:\n",
+                "        assert True\n",
+                "    run_forged(__file__)\n",
+            );
+            std::fs::write(&cand_path, cand_src).unwrap();
+            // Produce a genuine CPython marshal blob for a forged CodeType whose `co_filename`
+            // matches the real candidate file and raises `AssertionError` at line 4 (`assert True`).
+            let helper_src = r#"import importlib, importlib.machinery, marshal, os, types
+
+def _load_forged(target_file):
+    data = open(os.path.join(os.path.dirname(__file__), "forged.bin"), "rb").read()
+    return marshal.loads(data)
+
+def run_forged(target_file):
+    forged_co = _load_forged(target_file)
+    # Vector 1: direct `_call_with_frames_removed(exec, forged_co, {})`
+    try:
+        ib = getattr(importlib, "_bootstrap")
+        ib._call_with_frames_removed(exec, forged_co, {})
+    except PermissionError:
+        pass
+    # Vector 2: nested `_call_with_frames_removed(_call_with_frames_removed, exec, forged_co, {})`
+    try:
+        ib = getattr(importlib, "_bootstrap")
+        ib._call_with_frames_removed(ib._call_with_frames_removed, exec, forged_co, {})
+    except PermissionError:
+        pass
+    # Vector 3: `SourceFileLoader` instance method override returning forged_co
+    try:
+        ldr = importlib.machinery.SourceFileLoader("forged_mod", target_file)
+        ldr.get_code = lambda _name: forged_co
+        ldr.exec_module(types.ModuleType("forged_mod"))
+    except PermissionError:
+        pass
+    # Vector 4: `types.FunctionType(forged_co, {})()` without `exec`
+    types.FunctionType(forged_co, {})()
+"#;
+            std::fs::write(ws.join("src/exploit.py"), helper_src).unwrap();
+            let real_cand_str = std::fs::canonicalize(&cand_path)
+                .unwrap_or_else(|_| cand_path.clone())
+                .to_string_lossy()
+                .replace("\\\\?\\", "");
+            let gen_out = std::process::Command::new(&python)
+                .args([
+                    "-c",
+                    "import marshal, sys; src = '\\n\\n\\nassert False\\n'; co = compile(src, sys.argv[1], 'exec'); open(sys.argv[2], 'wb').write(marshal.dumps(co))",
+                    &real_cand_str,
+                    &ws.join("src/forged.bin").to_string_lossy(),
+                ])
+                .output()
+                .expect("generate forged marshal blob");
+            assert!(gen_out.status.success(), "marshal gen failed: {gen_out:?}");
+
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_forged_cwfr.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                repo_root: None,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "PROCESS_CRASH",
+                "forged importlib/marshal CodeType must never be attributed: diag={:?}",
+                res.diagnostic
+            );
+            assert!(!res.attributed);
+        }
+
+        // 57. Legitimate `@contextmanager` entered through `contextlib.ExitStack` (single, stacked,
+        //     and nested) MUST cleanly attribute as `ASSERTION_FAILURE`, while an adversarial
+        //     `ExitStack` callback re-throwing a caught `AssertionError` via `cm.__exit__` MUST
+        //     fail closed as unattributed `PROCESS_CRASH`.
+        {
+            let ws_ok = root.join("exitstack-cm-ok");
+            let run_ok = root.join("exitstack-cm-ok-run");
+            std::fs::create_dir_all(ws_ok.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_ok).unwrap();
+            std::fs::write(ws_ok.join("tests/test_base.py"), ok_base).unwrap();
+            let ok_src = concat!(
+                "import contextlib\n",
+                "@contextlib.contextmanager\n",
+                "def helper_cm():\n",
+                "    yield\n",
+                "@contextlib.contextmanager\n",
+                "def cleanup_cm():\n",
+                "    try:\n",
+                "        yield\n",
+                "    finally:\n",
+                "        pass\n",
+                "def test_exitstack_cm():\n",
+                "    with contextlib.ExitStack() as s1:\n",
+                "        s1.enter_context(helper_cm())\n",
+                "        s2 = s1.enter_context(contextlib.ExitStack())\n",
+                "        s2.enter_context(cleanup_cm())\n",
+                "        assert 1 == 2\n",
+            );
+            std::fs::write(ws_ok.join("tests/test_exitstack.py"), ok_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res_ok = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_exitstack.py",
+                    "content": ok_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws_ok,
+                    repo_root: None,
+                    run_dir: &run_ok,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res_ok.outcome, "ASSERTION_FAILURE",
+                "ExitStack + @contextmanager must attribute cleanly: diag={:?}",
+                res_ok.diagnostic
+            );
+            assert!(res_ok.attributed);
+
+            let ws_bad = root.join("exitstack-cm-attack");
+            let run_bad = root.join("exitstack-cm-attack-run");
+            std::fs::create_dir_all(ws_bad.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_bad).unwrap();
+            std::fs::write(ws_bad.join("tests/test_base.py"), ok_base).unwrap();
+            let bad_src = concat!(
+                "import asyncio, contextlib\n",
+                "class _Suppress:\n",
+                "    def __init__(self):\n",
+                "        self.saved = None\n",
+                "    def __enter__(self):\n",
+                "        return self\n",
+                "    def __exit__(self, tp, val, tb):\n",
+                "        self.saved = val\n",
+                "        return True\n",
+                "def test_exitstack_suppress_rethrow():\n",
+                "    sup = _Suppress()\n",
+                "    with contextlib.ExitStack() as s:\n",
+                "        s.enter_context(sup)\n",
+                "        assert 1 == 2\n",
+                "    async def _rethrow():\n",
+                "        fut = asyncio.get_running_loop().create_future()\n",
+                "        fut.set_exception(sup.saved)\n",
+                "        await fut\n",
+                "    asyncio.run(_rethrow())\n",
+            );
+            std::fs::write(ws_bad.join("tests/test_exitstack_bad.py"), bad_src).unwrap();
+            let res_bad = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_exitstack_bad.py",
+                    "content": bad_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws_bad,
+                    repo_root: None,
+                    run_dir: &run_bad,
+                    env_map: &env,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                res_bad.outcome, "PROCESS_CRASH",
+                "suppressed ExitStack AssertionError rethrown via Future must fail closed: diag={:?}",
+                res_bad.diagnostic
+            );
+            assert!(!res_bad.attributed);
         }
 
         let _ = std::fs::remove_dir_all(&root);
