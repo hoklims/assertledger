@@ -17,6 +17,7 @@ use std::path::Path;
 struct PytestImports {
     pytest_aliases: HashSet<String>,
     raises_aliases: HashSet<String>,
+    raises_exc_aliases: HashSet<String>,
     raises_group_aliases: HashSet<String>,
     warns_aliases: HashSet<String>,
     deprecated_call_aliases: HashSet<String>,
@@ -25,6 +26,7 @@ struct PytestImports {
     builtins_aliases: HashSet<String>,
     dynamic_exec_aliases: HashSet<String>,
     shadowed_names: HashSet<String>,
+    excinfo_vars: HashSet<String>,
 }
 
 fn collect_pytest_imports(statements: &[PyStatement]) -> PytestImports {
@@ -57,6 +59,9 @@ fn collect_pytest_imports(statements: &[PyStatement]) -> PytestImports {
                 record_simple_assignment_shadow(toks, &mut info);
             }
         }
+    }
+    for stmt in statements {
+        collect_excinfo_bindings_from_tokens(&stmt.tokens, &mut info);
     }
     info
 }
@@ -121,6 +126,9 @@ fn parse_from_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
             match orig {
                 "raises" => {
                     info.raises_aliases.insert(bound.to_string());
+                }
+                "RaisesExc" => {
+                    info.raises_exc_aliases.insert(bound.to_string());
                 }
                 "RaisesGroup" => {
                     info.raises_group_aliases.insert(bound.to_string());
@@ -334,6 +342,105 @@ fn tokens_contain_pytest_approx_call(tokens: &[PyToken], imports: &PytestImports
     false
 }
 
+fn raises_call_lparen_index(
+    tokens: &[PyToken],
+    idx: usize,
+    imports: &PytestImports,
+) -> Option<usize> {
+    if is_pytest_attr_call_at(tokens, idx, "raises", imports)
+        || is_pytest_attr_call_at(tokens, idx, "RaisesExc", imports)
+        || is_pytest_attr_call_at(tokens, idx, "RaisesGroup", imports)
+    {
+        return Some(idx + 3);
+    }
+    if is_imported_pytest_call_at(tokens, idx, &imports.raises_aliases, imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.raises_exc_aliases, imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.raises_group_aliases, imports)
+    {
+        return Some(idx + 1);
+    }
+    None
+}
+
+fn skip_balanced_parens(tokens: &[PyToken], open_idx: usize) -> Option<usize> {
+    if !tokens.get(open_idx).is_some_and(|t| t.text == "(") {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind == PyTokenKind::Op {
+            if tok.text == "(" {
+                depth += 1;
+            } else if tok.text == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_excinfo_bindings_from_tokens(tokens: &[PyToken], info: &mut PytestImports) {
+    if let Some((head, body)) = split_inline_compound_header(tokens) {
+        collect_excinfo_bindings_from_tokens(head, info);
+        collect_excinfo_bindings_from_tokens(body, info);
+        return;
+    }
+    let with_start = match (
+        tokens.first().map(|t| t.text.as_str()),
+        tokens.get(1).map(|t| t.text.as_str()),
+    ) {
+        (Some("with"), _) => Some(1usize),
+        (Some("async"), Some("with")) => Some(2usize),
+        _ => None,
+    };
+    if let Some(start) = with_start {
+        for i in start..tokens.len() {
+            if let Some(lparen) = raises_call_lparen_index(tokens, i, info)
+                && let Some(after) = skip_balanced_parens(tokens, lparen)
+                && tokens
+                    .get(after)
+                    .is_some_and(|t| t.kind == PyTokenKind::Ident && t.text == "as")
+                && let Some(var) = tokens
+                    .get(after + 1)
+                    .filter(|t| t.kind == PyTokenKind::Ident)
+            {
+                info.excinfo_vars.insert(var.text.clone());
+            }
+        }
+        return;
+    }
+    if let Some(lhs) = tokens.first().filter(|t| t.kind == PyTokenKind::Ident)
+        && tokens.get(1).is_some_and(|t| t.text == "=")
+        && raises_call_lparen_index(tokens, 2, info).is_some()
+    {
+        info.excinfo_vars.insert(lhs.text.clone());
+    }
+}
+
+fn is_captured_excinfo_match_call_at(
+    tokens: &[PyToken],
+    idx: usize,
+    imports: &PytestImports,
+) -> bool {
+    let Some(recv) = tokens.get(idx) else {
+        return false;
+    };
+    if recv.kind != PyTokenKind::Ident || !imports.excinfo_vars.contains(&recv.text) {
+        return false;
+    }
+    if idx > 0 && tokens.get(idx - 1).is_some_and(|p| p.text == ".") {
+        return false;
+    }
+    tokens.get(idx + 1).is_some_and(|t| t.text == ".")
+        && tokens
+            .get(idx + 2)
+            .is_some_and(|t| t.kind == PyTokenKind::Ident && t.text == "match")
+        && tokens.get(idx + 3).is_some_and(|t| t.text == "(")
+}
+
 fn is_pytest_context_assertion_call_at(
     tokens: &[PyToken],
     idx: usize,
@@ -341,6 +448,8 @@ fn is_pytest_context_assertion_call_at(
 ) -> bool {
     is_pytest_attr_call_at(tokens, idx, "raises", imports)
         || is_imported_pytest_call_at(tokens, idx, &imports.raises_aliases, imports)
+        || is_pytest_attr_call_at(tokens, idx, "RaisesExc", imports)
+        || is_imported_pytest_call_at(tokens, idx, &imports.raises_exc_aliases, imports)
         || is_pytest_attr_call_at(tokens, idx, "RaisesGroup", imports)
         || is_imported_pytest_call_at(tokens, idx, &imports.raises_group_aliases, imports)
         || is_pytest_attr_call_at(tokens, idx, "warns", imports)
@@ -400,6 +509,8 @@ fn is_direct_assertion_statement(tokens: &[PyToken], imports: &PytestImports) ->
         || is_pytest_attr_call_at(tokens, 0, "fail", imports)
         || is_imported_pytest_call_at(tokens, 0, &imports.fail_aliases, imports)
         || is_unittest_self_assert_call_at(tokens, 0)
+        || (is_captured_excinfo_match_call_at(tokens, 0, imports)
+            && !tokens_instantiate_assertion_error(tokens))
     {
         return true;
     }

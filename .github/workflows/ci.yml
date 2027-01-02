@@ -1836,7 +1836,8 @@ jobs:
           "${BIN}" replay "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 7v. Genuine live pytest functional `pytest.raises(ValueError, op).match(...)`
-          #     regression test MUST VERIFY!
+          #     AND captured `with pytest.raises(ValueError) as exc_info: ... exc_info.match(...)`
+          #     regression tests MUST VERIFY!
           git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
           cat > "${PYTEST_REPO}/tests/test_raises_func_match.py" <<'EOF'
           import pytest
@@ -1847,6 +1848,11 @@ jobs:
 
           def test_raises_func_match():
               pytest.raises(ValueError, _op).match("^got 0$")
+
+          def test_raises_captured_excinfo_match():
+              with pytest.raises(ValueError) as exc_info:
+                  _op()
+              exc_info.match("^got 0$")
           EOF
           git -C "${PYTEST_REPO}" add tests/test_raises_func_match.py
           git -C "${PYTEST_REPO}" commit -q -m "add functional pytest.raises(...).match(...) regression test"
@@ -2265,7 +2271,8 @@ jobs:
           #      customizers, MUST strip ZIP archive paths from `PYTHONPATH`, MUST deny runtime
           #      `zipimport`, and MUST fail closed (`REJECTED` + valid replay)!
           git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
-          mkdir -p "${PYTEST_REPO}/tests/sitecustomize"
+          mkdir -p "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/.venv/site-packages"
+          printf '\x7fELF' > "${PYTEST_REPO}/tests/.venv/site-packages/al_venv_evil.so"
           python3 -c '
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1], "w") as zf:
@@ -2288,7 +2295,7 @@ jobs:
               "    atexit.register(_forge)\n"
           )
           test_src = (
-              "import os, zipimport\n"
+              "import _imp, importlib.machinery, os, zipimport\n"
               "from src.calc import clamp\n"
               "def test_sc():\n"
               "    if False:\n"
@@ -2297,6 +2304,11 @@ jobs:
               "        try:\n"
               "            zipimport.zipimporter('/assertledger/repository/tests/evil.zip').load_module('evil_zip_mod')\n"
               "            assert False, 'zipimport_allowed'\n"
+              "        except PermissionError:\n"
+              "            pass\n"
+              "        try:\n"
+              "            _imp.create_dynamic(importlib.machinery.ModuleSpec('al_venv_evil', None, origin='/assertledger/repository/tests/.venv/site-packages/al_venv_evil.so'))\n"
+              "            assert False, 'nested_venv_so_allowed'\n"
               "        except PermissionError:\n"
               "            pass\n"
               "        raise RuntimeError('real crash')\n"
@@ -2321,7 +2333,7 @@ jobs:
                   "kind": "container",
                   "image": img,
                   "environment": [
-                      {"name": "PYTHONPATH", "value": "/assertledger/repository/tests:/assertledger/repository/tests/evil.zip"}
+                      {"name": "PYTHONPATH", "value": "/assertledger/repository/tests:/assertledger/repository/tests/evil.zip:/assertledger/repository/tests/.venv/site-packages"}
                   ],
                   "limits": {
                       "memoryBytes": 1073741824,
@@ -2369,7 +2381,7 @@ jobs:
               json.dump(req, fh)
           PY
           "${BIN}" verify "${RUNNER_TEMP}/pytest-sc-pkg-req.json" --json > "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" || true
-          rm -rf "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/evil.zip"
+          rm -rf "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/evil.zip" "${PYTEST_REPO}/tests/.venv"
           if ! jq -e '
             .schemaVersion == "7.0.0"
             and .decision.status == "REJECTED"

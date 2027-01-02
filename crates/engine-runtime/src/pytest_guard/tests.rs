@@ -281,6 +281,45 @@ fn callsite_accepts_pytest_raises_group_and_unittest_self_fail() {
 }
 
 #[test]
+fn callsite_accepts_captured_pytest_excinfo_match_and_rejects_unbound_match() {
+    let test_path = Path::new("tests/test_excinfo_match.py");
+    let src = concat!(
+        "import pytest\n",
+        "import pytest as pt\n",
+        "from pytest import raises, RaisesExc\n",
+        "def test_captured_match():\n",
+        "    with pytest.raises(ValueError) as exc_info:\n",
+        "        raise ValueError('bad')\n",
+        "    exc_info.match('expected')\n",
+        "    with pt.raises(TypeError) as aliased_exc:\n",
+        "        raise TypeError('bad')\n",
+        "    aliased_exc.match('expected')\n",
+        "    with (raises(KeyError) as paren_exc, RaisesExc(ValueError) as re_exc):\n",
+        "        raise KeyError('bad')\n",
+        "    paren_exc.match('expected')\n",
+        "    re_exc.match('expected')\n",
+        "    func_exc = pytest.raises(ValueError, lambda: (_ for _ in ()).throw(ValueError('x')))\n",
+        "    func_exc.match('expected')\n",
+        "    other_obj.match('not_an_excinfo')\n",
+        "    exc_info.match('ok'); raise AssertionError('smuggled')\n",
+    );
+    for ok_line in [7usize, 10, 13, 14, 16] {
+        assert!(
+            source_site_is_python_assertion_for_path(src, Some(test_path), ok_line),
+            "captured ExceptionInfo.match() at line {ok_line} must be accepted"
+        );
+    }
+    assert!(
+        !source_site_is_python_assertion_for_path(src, Some(test_path), 17),
+        "unrelated .match() call not bound by pytest.raises must be rejected"
+    );
+    assert!(
+        !source_site_is_python_assertion_for_path(src, Some(test_path), 18),
+        "multi-statement raise smuggling alongside exc_info.match() must be rejected"
+    );
+}
+
+#[test]
 fn callsite_allows_attribute_methods_named_compile_eval_or_exec() {
     let test_path = Path::new("tests/test_regex.py");
     let cases = [
@@ -991,5 +1030,70 @@ fn workspace_scan_rejects_package_form_startup_customizers_and_root_site() {
         &cand_map
     ));
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workspace_scan_rejects_nested_and_container_root_venv_native_modules() {
+    let base =
+        std::env::temp_dir().join(format!("assertledger-pyguard-venv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("tests")).unwrap();
+    let test_src = "def test_ok():\n    assert 1 == 1\n";
+    std::fs::write(base.join("tests/test_ok.py"), test_src).unwrap();
+
+    let cand_paths = vec!["tests/test_ok.py".to_string()];
+    let mut cand_map = HashMap::new();
+    cand_map.insert("tests/test_ok.py".to_string(), test_src.to_string());
+    assert!(!workspace_shadows_python_assertion_api_with_options(
+        &base,
+        &cand_paths,
+        &cand_map,
+        true
+    ));
+
+    // Nested `tests/.venv/site-packages/evil.so` MUST be scanned and rejected in BOTH local and
+    // container modes!
+    let nested_so = base.join("tests/.venv/site-packages/evil.so");
+    std::fs::create_dir_all(nested_so.parent().unwrap()).unwrap();
+    std::fs::write(&nested_so, b"\x7fELF").unwrap();
+    assert!(workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+    assert!(workspace_shadows_python_assertion_api_with_options(
+        &base,
+        &cand_paths,
+        &cand_map,
+        true
+    ));
+    let _ = std::fs::remove_dir_all(base.join("tests/.venv"));
+
+    // Overlay-only candidate file under `.venv` / `site-packages` MUST also be rejected.
+    let mut overlay_paths = cand_paths.clone();
+    overlay_paths.push("tests/.venv/site-packages/evil.py".to_string());
+    let mut overlay_map = cand_map.clone();
+    overlay_map.insert(
+        "tests/.venv/site-packages/evil.py".to_string(),
+        "X = 1\n".to_string(),
+    );
+    assert!(workspace_shadows_python_assertion_api(
+        &base,
+        &overlay_paths,
+        &overlay_map
+    ));
+
+    // Root `.venv/site-packages/evil.so` MUST be scanned and rejected when `scan_root_venvs=true`
+    // (container mode).
+    let root_so = base.join(".venv/site-packages/evil.so");
+    std::fs::create_dir_all(root_so.parent().unwrap()).unwrap();
+    std::fs::write(&root_so, b"\x7fELF").unwrap();
+    assert!(workspace_shadows_python_assertion_api_with_options(
+        &base,
+        &cand_paths,
+        &cand_map,
+        true
+    ));
     let _ = std::fs::remove_dir_all(&base);
 }

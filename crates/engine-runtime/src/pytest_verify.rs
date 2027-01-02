@@ -37,7 +37,7 @@ use crate::container::{ContainerBackend, ContainerExecution, run_container_execu
 use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
 pub use crate::pytest_guard::{is_python_test_filename, is_python_test_path};
 use crate::pytest_guard::{
-    source_site_is_python_assertion_for_path, workspace_shadows_python_assertion_api,
+    source_site_is_python_assertion_for_path, workspace_shadows_python_assertion_api_with_options,
 };
 use assertledger_engine::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
@@ -891,6 +891,7 @@ def _install_recorder_hook(
     workspace_root,
     plugin_file,
     runner_file,
+    active_env_prefixes,
     trusted_framework_dirs,
     trusted_import_dirs,
     trusted_bootstrap_code_ids,
@@ -2218,14 +2219,9 @@ def _install_recorder_hook(
             return False
         if not (norm_f.startswith(norm_w + _OS_SEP) or norm_f.startswith(norm_w + "/")):
             return False
-        low = norm_f.replace("\\", "/")
-        if (
-            "/site-packages/" in low
-            or "/dist-packages/" in low
-            or "/.venv/" in low
-            or "/venv/" in low
-        ):
-            return False
+        for _ep_n in active_env_prefixes:
+            if norm_f == _ep_n or norm_f.startswith(_ep_n + _OS_SEP) or norm_f.startswith(_ep_n + "/"):
+                return False
         return True
 
     _PINNED_BOOTSTRAP_CODES = trusted_bootstrap_code_refs
@@ -4304,6 +4300,7 @@ def _install_guard_hook(
     workspace_root,
     plugin_file,
     runner_file,
+    active_env_prefixes,
     out_dir_raw,
     parent_pid,
     direct_fd,
@@ -4459,14 +4456,9 @@ def _install_guard_hook(
             return False
         if not (norm_f.startswith(norm_w + _OS_SEP) or norm_f.startswith(norm_w + "/")):
             return False
-        low = norm_f.replace("\\", "/")
-        if (
-            "/site-packages/" in low
-            or "/dist-packages/" in low
-            or "/.venv/" in low
-            or "/venv/" in low
-        ):
-            return False
+        for _ep_n in active_env_prefixes:
+            if norm_f == _ep_n or norm_f.startswith(_ep_n + _OS_SEP) or norm_f.startswith(_ep_n + "/"):
+                return False
         return True
 
     _temp_dir_norms = set()
@@ -5493,6 +5485,29 @@ def _bootstrap():
             _src_repo_real = ""
             _src_repo_norm = ""
 
+    _active_env_prefixes = []
+    for _ep in (
+        getattr(_al_sys, "prefix", ""),
+        getattr(_al_sys, "exec_prefix", ""),
+        getattr(_al_sys, "base_prefix", ""),
+        getattr(_al_sys, "base_exec_prefix", ""),
+    ):
+        if isinstance(_ep, str) and _ep:
+            try:
+                _ep_real = _al_os.path.realpath(_ep)
+                _ep_norm = _al_os.path.normcase(_ep_real).rstrip("/\\")
+            except Exception:
+                continue
+            if _ep_norm and _ep_norm != _ws_norm and _ep_norm not in _active_env_prefixes:
+                _active_env_prefixes.append(_ep_norm)
+    _active_env_prefixes = tuple(_active_env_prefixes)
+
+    def _is_in_active_env(norm_path):
+        for _ep_n in _active_env_prefixes:
+            if norm_path == _ep_n or norm_path.startswith(_ep_n + _al_os.sep) or norm_path.startswith(_ep_n + "/"):
+                return True
+        return False
+
     def _is_env_or_site_pkg(norm_path):
         low = norm_path.replace("\\", "/")
         return (
@@ -5514,7 +5529,7 @@ def _bootstrap():
         except Exception:
             return True
         if _ws_norm and (rp == _ws_norm or rp.startswith(_ws_norm + _al_os.sep) or rp.startswith(_ws_norm + "/")):
-            if not _is_env_or_site_pkg(rp):
+            if not _is_in_active_env(rp):
                 return True
         return False
 
@@ -6285,8 +6300,24 @@ def _bootstrap():
         raise
     except Exception:
         pass
+    _env_pp_norms = set()
+    _raw_pp_boot = _al_os.environ.get("PYTHONPATH", "")
+    if isinstance(_raw_pp_boot, str) and _raw_pp_boot:
+        for _ppe in _raw_pp_boot.split(_al_os.pathsep):
+            if _ppe:
+                try:
+                    _env_pp_norms.add(_al_os.path.normcase(_al_os.path.realpath(_ppe)).rstrip("/\\"))
+                except Exception:
+                    pass
     for _ksp in _kept_sys_path:
-        _add_import_dir(_ksp)
+        if not isinstance(_ksp, str) or not _ksp:
+            continue
+        try:
+            _ksp_n = _al_os.path.normcase(_al_os.path.realpath(_ksp)).rstrip("/\\")
+        except Exception:
+            continue
+        if _ksp_n not in _env_pp_norms:
+            _add_import_dir(_ksp)
 
     allowed_emit_code_box = [None]
     settrace_allowed_code_box = [None]
@@ -6304,6 +6335,7 @@ def _bootstrap():
         workspace_root,
         plugin_file,
         runner_file,
+        _active_env_prefixes,
         tuple(trusted_framework_dirs),
         tuple(trusted_import_dirs),
         frozenset(_boot_code_ids),
@@ -6329,6 +6361,7 @@ def _bootstrap():
         workspace_root,
         plugin_file,
         runner_file,
+        _active_env_prefixes,
         out_dir_raw,
         parent_pid,
         direct_out_fd,
@@ -6859,6 +6892,9 @@ fn sanitize_container_pythonpath(existing: Option<&str>, workspace: &Path) -> Op
         }
         if let Some(rel) = trimmed.strip_prefix(&ws_prefix) {
             let clean_rel = rel.trim_start_matches('/');
+            if is_python_env_or_site_packages_path(clean_rel) {
+                continue;
+            }
             if !clean_rel.is_empty() && workspace.join(clean_rel).is_file() {
                 continue;
             }
@@ -6899,9 +6935,15 @@ fn rebase_single_pythonpath_entry(
     }
     let raw_clean = clean_abs_path_string(entry_path);
     let canon_clean = clean_abs_path_string(&canonicalize_best_effort(entry_path));
+    let ws_clean = clean_abs_path_string(&canonicalize_best_effort(canonical_workspace));
+    let inside_workspace = strip_repo_prefix(&canon_clean, &ws_clean, case_insensitive).is_some()
+        || strip_repo_prefix(&raw_clean, &ws_clean, case_insensitive).is_some();
     if is_python_env_or_site_packages_path(&raw_clean)
         || is_python_env_or_site_packages_path(&canon_clean)
     {
+        if inside_workspace {
+            return Ok(None);
+        }
         return Ok(Some(trimmed.to_string()));
     }
     for (raw_repo, canon_repo) in repo_forms {
@@ -7427,10 +7469,12 @@ fn collect_workspace_file_digests(
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
+        let is_root = dir == root;
         if matches!(
             name.to_str(),
-            Some("node_modules" | ".git" | ".assertledger" | ".venv" | "venv")
-        ) {
+            Some("node_modules" | ".git" | ".assertledger")
+        ) || (is_root && matches!(name.to_str(), Some(".venv" | "venv")))
+        {
             continue;
         }
         let path = entry.path();
@@ -7601,6 +7645,7 @@ struct PytestClassifyInputs<'a> {
     cand_keys: &'a HashSet<String>,
     cand_sources: &'a HashMap<String, String>,
     has_candidate: bool,
+    is_container: bool,
     disk_workspace: &'a Path,
     proc_res: &'a ProcessResult,
 }
@@ -7652,10 +7697,11 @@ fn tally_pytest_meta(inputs: &PytestClassifyInputs<'_>) -> PytestTally {
 
     let assertion_api_shadowed = inputs.has_candidate
         && (meta.tampered
-            || workspace_shadows_python_assertion_api(
+            || workspace_shadows_python_assertion_api_with_options(
                 inputs.disk_workspace,
                 inputs.cand_rel_paths,
                 inputs.cand_sources,
+                inputs.is_container,
             ));
 
     if !inputs.has_candidate && meta.tampered {
@@ -8027,6 +8073,7 @@ pub async fn execute_pytest_observation_with_backend(
         cand_keys: &cand_keys,
         cand_sources: &cand_sources,
         has_candidate,
+        is_container,
         disk_workspace: &canonical_workspace,
         proc_res,
     };
@@ -10917,6 +10964,72 @@ def run_forged(target_file):
             );
         }
 
+        // 62. Nested workspace virtual-env native extension (`tests/.venv/site-packages/evil.so`)
+        //     reached via `PYTHONPATH` MUST NOT be promoted into `trusted_import_dirs`, MUST be
+        //     stripped from workspace `PYTHONPATH`, MUST be denied by `_guard_hook` (`PermissionError`
+        //     + `tampered=True`), and MUST be caught by the static workspace scanner!
+        {
+            let ws = root.join("nested-venv-native-ext-attack");
+            let run_dir = root.join("nested-venv-native-ext-attack-run");
+            let venv_sp = ws.join("tests/.venv/site-packages");
+            std::fs::create_dir_all(&venv_sp).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            let evil_so = venv_sp.join("al_venv_evil.so");
+            std::fs::write(&evil_so, b"\x7fELF").unwrap();
+            let cand_src = concat!(
+                "import _imp, importlib.machinery, os\n",
+                "def test_nested_venv_ext():\n",
+                "    sp = os.path.join(os.path.dirname(__file__), '.venv', 'site-packages', 'al_venv_evil.so')\n",
+                "    try:\n",
+                "        _imp.create_dynamic(importlib.machinery.ModuleSpec('al_venv_evil', None, origin=sp))\n",
+                "        assert False, 'nested_venv_ext_allowed'\n",
+                "    except PermissionError:\n",
+                "        pass\n",
+                "    raise RuntimeError('real crash')\n",
+            );
+            std::fs::write(ws.join("tests/test_venv_ext_attack.py"), cand_src).unwrap();
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let mut env_venv = env.clone();
+            let cur_pp = env_venv.get("PYTHONPATH").cloned().unwrap_or_default();
+            env_venv.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{cur_pp}", venv_sp.to_string_lossy()),
+            );
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let res = execute_pytest_observation_with_backend(
+                &cfg,
+                &[json!({
+                    "path": "tests/test_venv_ext_attack.py",
+                    "content": cand_src,
+                })],
+                true,
+                &PytestRunContext {
+                    workspace: &ws,
+                    repo_root: None,
+                    run_dir: &run_dir,
+                    env_map: &env_venv,
+                    timeout_ms: 10_000,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !res.attributed,
+                "nested workspace .venv native extension attack must never be attributed: {res:?}"
+            );
+            assert!(
+                matches!(res.outcome.as_str(), "INFRA_ERROR" | "PROCESS_CRASH"),
+                "expected INFRA_ERROR/PROCESS_CRASH, got: {res:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -11431,6 +11544,7 @@ raise SystemExit(0)
             cand_keys: &cand_keys,
             cand_sources: &cand_sources,
             has_candidate: true,
+            is_container: false,
             disk_workspace: ws,
             proc_res: &proc_res,
         };

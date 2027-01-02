@@ -11,11 +11,9 @@ use std::path::{Path, PathBuf};
 
 const WORKSPACE_PY_SCAN_FILE_LIMIT: usize = 4096;
 
-const SKIPPED_DIRS: &[&str] = &[
+const SKIPPED_ALWAYS_DIRS: &[&str] = &[
     ".git",
     "node_modules",
-    ".venv",
-    "venv",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
@@ -23,6 +21,11 @@ const SKIPPED_DIRS: &[&str] = &[
     "target",
     ".assertledger",
 ];
+
+const SKIPPED_ROOT_LOCAL_VENV_DIRS: &[&str] = &[".venv", "venv"];
+
+const FORBIDDEN_CANDIDATE_VENV_SEGMENTS: &[&str] =
+    &[".venv", "venv", "site-packages", "dist-packages"];
 
 const FORBIDDEN_UNINSPECTABLE_EXTENSIONS: &[&str] = &[
     ".pth", ".pyc", ".pyo", ".pyw", ".so", ".pyd", ".dylib", ".dll", ".pyz", ".pyzw", ".egg",
@@ -139,6 +142,9 @@ fn candidate_rel_has_forbidden_segment(trimmed_rel: &str) -> bool {
         let is_last = segments.peek().is_none();
         let seg_lower = seg.to_ascii_lowercase();
         let is_root = seg_idx == 0;
+        if !is_last && FORBIDDEN_CANDIDATE_VENV_SEGMENTS.contains(&seg_lower.as_str()) {
+            return true;
+        }
         if is_forbidden_shadow_entry(&seg_lower, is_root, !is_last) {
             return true;
         }
@@ -163,10 +169,29 @@ fn normalize_candidate_set(
 
 /// Scans candidate `.py` sources and all workspace `.py` files (including `conftest.py`)
 /// and returns `true` (fail closed) if any shadowing, tampering, or forbidden file exists.
+#[cfg(test)]
 pub(crate) fn workspace_shadows_python_assertion_api(
     workspace: &Path,
     candidate_paths: &[String],
     candidate_sources: &HashMap<String, String>,
+) -> bool {
+    workspace_shadows_python_assertion_api_with_options(
+        workspace,
+        candidate_paths,
+        candidate_sources,
+        false,
+    )
+}
+
+/// Same as [`workspace_shadows_python_assertion_api`], with explicit control over whether
+/// root-level `.venv` / `venv` directories are scanned (`true` in container mode, where the
+/// interpreter lives in the immutable image and workspace virtual environments are untrusted).
+/// Nested `.venv` / `venv` directories (such as `tests/.venv`) are ALWAYS scanned.
+pub(crate) fn workspace_shadows_python_assertion_api_with_options(
+    workspace: &Path,
+    candidate_paths: &[String],
+    candidate_sources: &HashMap<String, String>,
+    scan_root_venvs: bool,
 ) -> bool {
     let cand_keys = normalize_candidate_set(candidate_paths, candidate_sources);
 
@@ -215,7 +240,13 @@ pub(crate) fn workspace_shadows_python_assertion_api(
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             let name_lower = name_str.to_ascii_lowercase();
-            if SKIPPED_DIRS.contains(&name_lower.as_str()) {
+            if SKIPPED_ALWAYS_DIRS.contains(&name_lower.as_str()) {
+                continue;
+            }
+            if is_root
+                && !scan_root_venvs
+                && SKIPPED_ROOT_LOCAL_VENV_DIRS.contains(&name_lower.as_str())
+            {
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {

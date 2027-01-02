@@ -159,10 +159,25 @@ pub(crate) fn source_shadows_python_assertion_api(
 /// Scans candidate `.py` sources and workspace `.py` files (including `conftest.py` at any depth)
 /// and fails closed (`true`) if any assertion-API shadowing, builtin/pytest mutation, lifecycle
 /// hook hijack, exit tampering, or forbidden shadow module file is present.
+#[cfg(test)]
 pub(crate) fn workspace_shadows_python_assertion_api(
     workspace: &Path,
     candidate_paths: &[String],
     candidate_sources: &HashMap<String, String>,
 ) -> bool {
     workspace::workspace_shadows_python_assertion_api(workspace, candidate_paths, candidate_sources)
+}
+
+pub(crate) fn workspace_shadows_python_assertion_api_with_options(
+    workspace: &Path,
+    candidate_paths: &[String],
+    candidate_sources: &HashMap<String, String>,
+    scan_root_venvs: bool,
+) -> bool {
+    workspace::workspace_shadows_python_assertion_api_with_options(
+        workspace,
+        candidate_paths,
+        candidate_sources,
+        scan_root_venvs,
+    )
 }
