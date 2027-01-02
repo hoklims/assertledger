@@ -216,7 +216,41 @@ fn container_transport_command_docker_create_and_tar_archive_roundtrip() {
     assert_eq!(payload["HostConfig"]["NetworkMode"], "none");
     assert_eq!(payload["HostConfig"]["ReadonlyRootfs"], true);
     assert_eq!(payload["HostConfig"]["NanoCpus"], 2_500_000_000u64);
+    assert_eq!(
+        payload["HostConfig"]["Tmpfs"]["/tmp"],
+        "rw,nosuid,nodev,size=67108864"
+    );
     assert_eq!(payload["Cmd"], json!(["--test"]));
+
+    // Optional `noexec` hardening on `/tmp` tmpfs MUST be accepted and preserved, while unsafe
+    // tmpfs flags such as `exec` or `suid` MUST still be refused.
+    let noexec_args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg.starts_with("--tmpfs=") {
+                "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=67108864".to_string()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let noexec_payload =
+        build_docker_create_request(&noexec_args).expect("noexec tmpfs docker create request");
+    assert_eq!(
+        noexec_payload["HostConfig"]["Tmpfs"]["/tmp"],
+        "rw,nosuid,nodev,noexec,size=67108864"
+    );
+    let unsafe_tmpfs_args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg.starts_with("--tmpfs=") {
+                "--tmpfs=/tmp:rw,nosuid,nodev,exec,size=67108864".to_string()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    assert!(build_docker_create_request(&unsafe_tmpfs_args).is_err());
 
     // Removing --read-only or adding unknown flag MUST be refused!
     let mut tampered = args.clone();

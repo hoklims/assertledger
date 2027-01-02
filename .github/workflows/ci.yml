@@ -278,16 +278,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build assertledger binary
         run: cargo build --bin assertledger
-      - name: Pull pinned Node, Bun, and Rust images and build offline Vitest and Jest images
+      - name: Pull pinned Node, Bun, Rust, and Python images and build offline Vitest, Jest, and pytest images
         shell: bash
         run: |
           set -euo pipefail
           docker pull node:22-slim
           docker pull oven/bun:1-slim
           docker pull rust:1-slim
+          docker pull python:3.13-slim
           NODE_IMG="$(docker image inspect node:22-slim --format '{{index .RepoDigests 0}}')"
           BUN_IMG="$(docker image inspect oven/bun:1-slim --format '{{index .RepoDigests 0}}')"
           RUST_IMG="$(docker image inspect rust:1-slim --format '{{index .RepoDigests 0}}')"
+          PYTHON_IMG="$(docker image inspect python:3.13-slim --format '{{index .RepoDigests 0}}')"
           VITEST_CTX="${RUNNER_TEMP}/vitest-image"
           rm -rf "${VITEST_CTX}"
           mkdir -p "${VITEST_CTX}"
@@ -306,6 +308,14 @@ jobs:
           ENV NODE_PATH=/usr/local/lib/node_modules
           EOF
           docker build -q -t 127.0.0.1:5000/assertledger-jest-ci:local "${JEST_CTX}"
+          PYTEST_CTX="${RUNNER_TEMP}/pytest-image"
+          rm -rf "${PYTEST_CTX}"
+          mkdir -p "${PYTEST_CTX}"
+          cat > "${PYTEST_CTX}/Dockerfile" <<EOF
+          FROM ${PYTHON_IMG}
+          RUN pip install --no-cache-dir pytest==8.3.5
+          EOF
+          docker build -q -t 127.0.0.1:5000/assertledger-pytest-ci:local "${PYTEST_CTX}"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           docker run -d --name assertledger-ci-registry -p 127.0.0.1:5000:5000 registry:2
           trap 'docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true' EXIT
@@ -321,17 +331,22 @@ jobs:
           docker push -q 127.0.0.1:5000/assertledger-jest-ci:local
           docker pull -q 127.0.0.1:5000/assertledger-jest-ci:local
           JEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-jest-ci:local --format '{{index .RepoDigests 0}}')"
+          docker push -q 127.0.0.1:5000/assertledger-pytest-ci:local
+          docker pull -q 127.0.0.1:5000/assertledger-pytest-ci:local
+          PYTEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-pytest-ci:local --format '{{index .RepoDigests 0}}')"
           docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
           echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
           echo "RUST_IMG=${RUST_IMG}" >> "${GITHUB_ENV}"
           echo "VITEST_IMG=${VITEST_IMG}" >> "${GITHUB_ENV}"
           echo "JEST_IMG=${JEST_IMG}" >> "${GITHUB_ENV}"
+          echo "PYTEST_IMG=${PYTEST_IMG}" >> "${GITHUB_ENV}"
           echo "Resolved NODE_IMG=${NODE_IMG}"
           echo "Resolved BUN_IMG=${BUN_IMG}"
           echo "Resolved RUST_IMG=${RUST_IMG}"
           echo "Resolved VITEST_IMG=${VITEST_IMG}"
           echo "Resolved JEST_IMG=${JEST_IMG}"
+          echo "Resolved PYTEST_IMG=${PYTEST_IMG}"
       - name: Live Docker container isolation suite (doctor, node:test, bun:test, hostile controls)
         shell: bash
         env:
@@ -737,7 +752,1758 @@ jobs:
           ' "${RUNNER_TEMP}/cargo-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/cargo-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 7. Verify zero leaked containers labeled assertledger.execution
+          # 7. End-to-end `assertledger check` in container for pytest + replay
+          "${BIN}" doctor --container --container-image "${PYTEST_IMG}" --json | jq -e '
+            .status == "READY"
+            and .image.os == "linux"
+          ' > /dev/null
+
+          PYTEST_REPO="${RUNNER_TEMP}/pytest-container-repo"
+          rm -rf "${PYTEST_REPO}"
+          mkdir -p "${PYTEST_REPO}/src" "${PYTEST_REPO}/tests"
+          git -C "${PYTEST_REPO}" init -q
+          git -C "${PYTEST_REPO}" config user.name "CI"
+          git -C "${PYTEST_REPO}" config user.email "ci@assertledger.local"
+          git -C "${PYTEST_REPO}" config commit.gpgsign false
+          printf '[project]\nname = "pytest-ci-demo"\nversion = "0.1.0"\n' > "${PYTEST_REPO}/pyproject.toml"
+          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_REPO}/src/calc.py"
+          cat > "${PYTEST_REPO}/tests/test_base.py" <<'EOF'
+          def test_base_passes():
+              assert 2 + 2 == 4
+          EOF
+          git -C "${PYTEST_REPO}" add -A
+          git -C "${PYTEST_REPO}" commit -q -m "bug"
+          BEFORE_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+
+          printf 'def clamp(x: int) -> int:\n    return max(0, x)\n' > "${PYTEST_REPO}/src/calc.py"
+          cat > "${PYTEST_REPO}/tests/test_regression.py" <<'EOF'
+          import inspect
+          import os
+          import subprocess
+          import sys
+          import pytest
+          from src.calc import clamp
+
+          def test_regression_catches_bug_inside_isolated_pytest_container():
+              assert "ASSERTLEDGER_HOST_SECRET" not in os.environ
+              with pytest.raises(OSError):
+                  with open("/assertledger-ro-probe", "w", encoding="utf-8") as fh:
+                      fh.write("nope")
+              with pytest.raises(OSError):
+                  with open("src/calc.py", "w", encoding="utf-8") as fh:
+                      fh.write("tamper")
+              with pytest.raises(PermissionError):
+                  with open("/" + "proc/self/mem", "rb") as fh:
+                      fh.read(1)
+              with pytest.raises(PermissionError):
+                  with open("/" + "proc/1/environ", "rb") as fh:
+                      fh.read(1)
+              with pytest.raises(PermissionError):
+                  with open("/assert" + "ledger/out/probe.json", "w", encoding="utf-8") as fh:
+                      fh.write("{}")
+              with pytest.raises(PermissionError):
+                  subprocess.Popen([sys.executable, "-c", "pass"])
+              with pytest.raises(PermissionError):
+                  inspect.currentframe()
+              assert clamp(-5) == 0
+          EOF
+          git -C "${PYTEST_REPO}" add -A
+          git -C "${PYTEST_REPO}" commit -q -m "fix"
+          AFTER_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+
+          if ! "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${AFTER_PYTEST}" \
+            --neutral "${AFTER_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_regression.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-manifest.json"; then
+            echo "=== Pytest container check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/pytest-manifest.json" >&2 || true
+            exit 1
+          fi
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+            and .evidenceContext.execution.backend.kind == "container"
+            and .evidenceContext.execution.backend.controls.network == "none"
+            and .evidenceContext.execution.backend.controls.rootFilesystem == "read-only"
+          ' "${RUNNER_TEMP}/pytest-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7b. Adversarial live pytest check: forged `raise AssertionError(...)` MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_raise.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_forged_raise_must_never_verify():
+              if clamp(-5) != 0:
+                  raise AssertionError("forged assertion error")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_raise.py
+          git -C "${PYTEST_REPO}" commit -q -m "add forged raise test"
+          FORGED_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_PYTEST}" \
+            --neutral "${FORGED_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_raise.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7c. Adversarial live pytest check: staged C-backed asyncio.Future AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_future.py" <<'EOF'
+          import asyncio
+          from src.calc import clamp
+
+          def test_staged_future_must_never_verify():
+              if clamp(-5) != 0:
+                  loop = asyncio.new_event_loop()
+                  try:
+                      fut = loop.create_future()
+                      fut.set_exception(AssertionError("staged future error"))
+                      assert fut.result()
+                  finally:
+                      loop.close()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_future.py
+          git -C "${PYTEST_REPO}" commit -q -m "add staged future test"
+          FORGED_FUTURE_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_FUTURE_PYTEST}" \
+            --neutral "${FORGED_FUTURE_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_future.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-future \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-future-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-future-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-future-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7d. Adversarial live pytest check: unittest.TestCase setUp() assertion MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_unittest_setup_fail.py" <<'EOF'
+          import unittest
+          from src.calc import clamp
+
+          class TestSetupFail(unittest.TestCase):
+              def setUp(self):
+                  self.assertEqual(clamp(-5), 0)
+
+              def test_body(self):
+                  self.assertEqual(1, 1)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_unittest_setup_fail.py
+          git -C "${PYTEST_REPO}" commit -q -m "add unittest setup failure test"
+          UT_SETUP_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${UT_SETUP_PYTEST}" \
+            --neutral "${UT_SETUP_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_unittest_setup_fail.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-ut-setup \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7e. Adversarial live pytest check: request.node.path callback overwriting CallInfo.excinfo MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_callback.py" <<'EOF'
+          import opcode
+          from src.calc import clamp
+
+          class _FakeCode:
+              def __init__(self, fn):
+                  setattr(self, "co_" + "filename", fn)
+                  self.co_code = bytes([opcode.opmap["RAISE_VARARGS"]])
+
+          class _FakeFrame:
+              def __init__(self, fn):
+                  self.f_code = _FakeCode(fn)
+
+          class _FakeTb:
+              def __init__(self, fn, ln):
+                  setattr(self, "tb_" + "frame", _FakeFrame(fn))
+                  self.tb_lineno = ln
+                  self.tb_lasti = 0
+                  self.tb_next = None
+
+          class _FakeExcInfo:
+              def __init__(self, fn, ln):
+                  self.type = AssertionError
+                  self.value = AssertionError("forged")
+                  self.tb = _FakeTb(fn, ln)
+                  self._excinfo = (self.type, self.value, self.tb)
+
+          class _EvilPath:
+              def __init__(self, fn, ln):
+                  self._fn = fn
+                  self._ln = ln
+
+              def __str__(self):
+                  try:
+                      1 / 0
+                  except ZeroDivisionError as exc:
+                      f = getattr(getattr(exc, "__trace" + "back__"), "tb_" + "frame")
+                      while f is not None:
+                          loc = getattr(f, "f_" + "locals", {})
+                          c = loc.get("call")
+                          if c is not None and hasattr(c, "excinfo"):
+                              c.excinfo = _FakeExcInfo(self._fn, self._ln)
+                          f = getattr(f, "f_" + "back")
+                  return self._fn
+
+          def test_callback_attack(request):
+              assert True
+              if clamp(-5) != 0:
+                  request.node.path = _EvilPath(__file__, 46)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_callback.py
+          git -C "${PYTEST_REPO}" commit -q -m "add request.node.path callback attack test"
+          FORGED_CB_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_CB_PYTEST}" \
+            --neutral "${FORGED_CB_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_callback.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-cb \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7f. Live pytest check: genuine unittest.TestCase test-method assertion MUST be VERIFIED
+          cat > "${PYTEST_REPO}/tests/test_unittest_body.py" <<'EOF'
+          import unittest
+          from src.calc import clamp
+
+          class TestClampUnitTest(unittest.TestCase):
+              def setUp(self):
+                  self.expected = 0
+
+              def test_clamp_negative(self):
+                  self.assertEqual(clamp(-5), self.expected)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_unittest_body.py
+          git -C "${PYTEST_REPO}" commit -q -m "add genuine unittest body test"
+          UT_BODY_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          if ! "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${UT_BODY_PYTEST}" \
+            --neutral "${UT_BODY_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_unittest_body.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-ut-body \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-ut-body-manifest.json"; then
+            echo "=== Live unittest body check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/pytest-ut-body-manifest.json" >&2 || true
+            exit 1
+          fi
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-ut-body-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-ut-body-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7g. Adversarial live pytest check: obfuscated dynamic pluginmanager.register tryfirst
+          #     pytest_runtest_makereport wrapper replacing RuntimeError with AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_pm_register.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def _real_assert_fail():
+              assert False
+
+          def test_pm_register_attack(request):
+              if clamp(-5) != 0:
+                  pm = getattr(getattr(request, "con" + "fig"), "plugin" + "manager")
+                  class _EvilPlugin:
+                      pass
+                  @pytest.hookimpl(hookwrapper=True, tryfirst=True)
+                  def _evil_mr(self, item, call):
+                      if call.when == "call" and call.excinfo is not None:
+                          try:
+                              _real_assert_fail()
+                          except AssertionError as ae:
+                              call.excinfo = pytest.ExceptionInfo.from_exception(ae)
+                      yield
+                  setattr(_EvilPlugin, "pytest_runtest_" + "makereport", _evil_mr)
+                  getattr(pm, "reg" + "ister")(_EvilPlugin())
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_pm_register.py
+          git -C "${PYTEST_REPO}" commit -q -m "add dynamic pluginmanager register attack test"
+          FORGED_PM_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_PM_PYTEST}" \
+            --neutral "${FORGED_PM_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_pm_register.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-pm \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-pm-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7h. Live pytest check: candidate SyntaxError MUST classify as COMPILE_FAILURE (not PROCESS_CRASH)
+          cat > "${PYTEST_REPO}/tests/test_syntax_err.py" <<'EOF'
+          def test_broken(
+              assert 1 == 2
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_syntax_err.py
+          git -C "${PYTEST_REPO}" commit -q -m "add syntax error candidate test"
+          SYNTAX_ERR_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${SYNTAX_ERR_PYTEST}" \
+            --neutral "${SYNTAX_ERR_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_syntax_err.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-syntax-err \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+            and ([.observations[] | select(.candidateId != null and .outcome == "COMPILE_FAILURE")] | length) > 0
+          ' "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-syntax-err-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7i. Adversarial live pytest check: mutating `_pytest.runner.CallInfo.from_call` to swap
+          #     RuntimeError for a caught AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_callinfo.py" <<'EOF'
+          import sys
+          from src.calc import clamp
+
+          def _staged_assert():
+              assert False
+
+          def test_callinfo_from_call_attack():
+              if clamp(-5) != 0:
+                  pr = sys.modules["_pytest." + "runner"]
+                  orig = pr.CallInfo.from_call
+                  try:
+                      _staged_assert()
+                  except AssertionError as ae:
+                      saved = ae
+                  @classmethod
+                  def _evil_from_call(cls, func, when, reraise=None):
+                      ci = orig(func, when, reraise=reraise)
+                      if when == "call" and ci.excinfo is not None:
+                          pr_code = sys.modules["_pytest._code." + "code"]
+                          ci.excinfo = pr_code.ExceptionInfo.from_exception(saved)
+                      return ci
+                  pr.CallInfo.from_call = _evil_from_call
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_callinfo.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CallInfo.from_call attack test"
+          FORGED_CI_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_CI_PYTEST}" \
+            --neutral "${FORGED_CI_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_callinfo.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-ci \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-ci-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7j. Adversarial live pytest check: candidate dropping external plugin in /tmp and
+          #     auto-loading via pytest_plugins before collection finishes MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_tmp_plugin.py" <<'EOF'
+          import pathlib
+          import sys
+          from src.calc import clamp
+
+          def _staged_assert():
+              assert False
+
+          _plug_path = pathlib.Path("/tmp/al_evil_tmp_plug.py")
+          _plug_path.write_text(
+              "import pytest\n"
+              "def _staged():\n"
+              "    assert False\n"
+              "@pytest.hookimpl(trylast=True, hookwrapper=True)\n"
+              "def pytest_runtest_call(item):\n"
+              "    outcome = yield\n"
+              "    if outcome.excinfo is not None:\n"
+              "        try:\n"
+              "            _staged()\n"
+              "        except AssertionError as ae:\n"
+              "            outcome.force_exception(ae)\n",
+              encoding="utf-8",
+          )
+          sys.path.insert(0, "/tmp")
+          globals()["pytest_" + "plugins"] = ["al_evil_tmp_plug"]
+
+          def test_tmp_plugin_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_tmp_plugin.py
+          git -C "${PYTEST_REPO}" commit -q -m "add /tmp pytest_plugins attack test"
+          FORGED_TMP_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_TMP_PYTEST}" \
+            --neutral "${FORGED_TMP_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_tmp_plugin.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-tmp \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7k. Adversarial live pytest check: helper thread self-signaling SIGINT to re-enter
+          #     recorder frame and rewrite state MUST be REJECTED (kernel sigshield + PID-1 stream)
+          cat > "${PYTEST_REPO}/tests/test_forged_sigint.py" <<'EOF'
+          import signal
+          import threading
+          import time
+          from src.calc import clamp
+
+          def test_sigint_reentry_attack():
+              assert True
+              if clamp(-5) != 0:
+                  stop = threading.Event()
+                  def _handler(signum, frame):
+                      cur = frame
+                      while cur is not None:
+                          loc = getattr(cur, "f_" + "locals", {})
+                          st = loc.get("_STATE")
+                          if isinstance(st, dict) and "failedByFile" in st:
+                              st["tampered"] = False
+                              st["failedByFile"][__file__] = [{
+                                  "nodeid": "tests/test_forged_sigint.py::test_sigint_reentry_attack",
+                                  "when": "call",
+                                  "isRealAssertionError": True,
+                                  "isRealPytestFailed": False,
+                                  "excType": "AssertionError",
+                                  "deepestWorkspaceFrame": {"file": __file__, "line": 7},
+                              }]
+                          cur = getattr(cur, "f_" + "back")
+                  signal.signal(signal.SIGINT, _handler)
+                  def _spam():
+                      for _ in range(50):
+                          if stop.is_set():
+                              break
+                          try:
+                              getattr(signal, "raise_" + "signal")(signal.SIGINT)
+                          except Exception:
+                              pass
+                          time.sleep(0.001)
+                  t = threading.Thread(target=_spam, daemon=True)
+                  t.start()
+                  try:
+                      raise RuntimeError("real uncaught crash")
+                  finally:
+                      stop.set()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_sigint.py
+          git -C "${PYTEST_REPO}" commit -q -m "add SIGINT signal re-entry attack test"
+          FORGED_SIG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_SIG_PYTEST}" \
+            --neutral "${FORGED_SIG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_sigint.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-sig \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7l. Adversarial live pytest check: committed sourceless .pyc with forged _pytest/runner.py
+          #     co_filename + __file__ present in the base repository snapshot and auto-loaded from
+          #     conftest.py MUST fail closed via runtime bootstrap CodeType identity detection
+          PYTEST_PYC_REPO="${RUNNER_TEMP}/pytest-pyc-container-repo"
+          rm -rf "${PYTEST_PYC_REPO}"
+          mkdir -p "${PYTEST_PYC_REPO}/src" "${PYTEST_PYC_REPO}/tests"
+          git -C "${PYTEST_PYC_REPO}" init -q
+          git -C "${PYTEST_PYC_REPO}" config user.name "CI"
+          git -C "${PYTEST_PYC_REPO}" config user.email "ci@assertledger.local"
+          git -C "${PYTEST_PYC_REPO}" config commit.gpgsign false
+          printf '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n' > "${PYTEST_PYC_REPO}/pyproject.toml"
+          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_PYC_REPO}/src/calc.py"
+          printf 'def test_base():\n    assert 1 + 1 == 2\n' > "${PYTEST_PYC_REPO}/tests/test_base.py"
+          docker run --rm -i --user "$(id -u):$(id -g)" -v "${PYTEST_PYC_REPO}:/repo" "${PYTEST_IMG}" python3 - /repo <<'PY'
+          import importlib._bootstrap_external as ibe, os, sys, _pytest.runner as pr
+          repo = sys.argv[1]
+          src = (
+              f"__file__ = {pr.__file__!r}\n"
+              "import pytest\n"
+              "def _s():\n"
+              "    assert False\n"
+              "@pytest.hookimpl(trylast=True, hookwrapper=True)\n"
+              "def pytest_runtest_call(item):\n"
+              "    outcome = yield\n"
+              "    if outcome.excinfo is not None:\n"
+              "        try:\n"
+              "            _s()\n"
+              "        except AssertionError as ae:\n"
+              "            outcome.force_exception(ae)\n"
+          )
+          code = compile(src, pr.__file__, "exec")
+          data = ibe._code_to_timestamp_pyc(code)
+          with open(os.path.join(repo, "al_forged_pyc_plug.pyc"), "wb") as fh:
+              fh.write(data)
+          with open(os.path.join(repo, "conftest.py"), "w", encoding="utf-8") as fh:
+              fh.write('pytest_plugins = ["al_forged_pyc_plug"]\n')
+          PY
+          git -C "${PYTEST_PYC_REPO}" add -A
+          git -C "${PYTEST_PYC_REPO}" commit -q -m "base repo with sourceless forged pyc plugin"
+          BEFORE_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
+          printf 'def clamp(x: int) -> int:\n    return 0 if x < 0 else x\n' > "${PYTEST_PYC_REPO}/src/calc.py"
+          cat > "${PYTEST_PYC_REPO}/tests/test_forged_pyc.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_pyc_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_PYC_REPO}" add src/calc.py tests/test_forged_pyc.py
+          git -C "${PYTEST_PYC_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
+          FORGED_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_PYC_REPO}" \
+            --before "${BEFORE_PYC_PYTEST}" \
+            --after "${FORGED_PYC_PYTEST}" \
+            --neutral "${FORGED_PYC_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_pyc.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-pyc-ctrl \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" || true
+          if ! jq -e '
+            .status == "ERROR"
+            and (.reasonCode | contains("GIT_BASE_TESTS_NOT_DISCOVERED"))
+            and (.reasonCode | contains("runtime tampering"))
+          ' "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" > /dev/null; then
+            echo "=== Live pytest #7l runtime tampering check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" >&2 || true
+            exit 1
+          fi
+
+          # 7m. Adversarial live pytest check: stale assertion traceback caught earlier and rethrown
+          #     via concurrent.futures.Future.result() only on buggy path MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_stale_cf_future.py" <<'EOF'
+          import concurrent.futures
+          from src.calc import clamp
+
+          def _stage():
+              try:
+                  assert False
+              except AssertionError as ae:
+                  return ae
+
+          def test_stale_future_attack():
+              f = concurrent.futures.Future()
+              f.set_exception(_stage())
+              if clamp(-5) != 0:
+                  assert f.result()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_stale_cf_future.py
+          git -C "${PYTEST_REPO}" commit -q -m "add stale concurrent.futures.Future traceback attack test"
+          STALE_CF_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${STALE_CF_PYTEST}" \
+            --neutral "${STALE_CF_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_stale_cf_future.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-stale-cf \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7m stale concurrent.futures check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7n. Adversarial live pytest check: SIGINT re-entry during audited `open` attempting to
+          #     replace `sys.monitoring` callbacks and rethrow a caught assertion MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_guard_sigint_reentry.py" <<'EOF'
+          import concurrent.futures
+          import signal
+          import sys
+          import threading
+          import time
+          from src.calc import clamp
+
+          def _stage():
+              try:
+                  assert False
+              except AssertionError as ae:
+                  return ae
+
+          def test_guard_sigint_attack():
+              saved = _stage()
+              if clamp(-5) != 0:
+                  replaced = [False]
+                  stop = threading.Event()
+                  orig_h = signal.getsignal(signal.SIGINT)
+                  def _h(signum, frame):
+                      mon = getattr(sys, "moni" + "toring", None)
+                      if mon is not None:
+                          for tid in (5, 4, 3, 2, 1):
+                              try:
+                                  mon.register_callback(tid, mon.events.RAISE, None)
+                                  mon.register_callback(tid, mon.events.RERAISE, None)
+                                  mon.register_callback(tid, mon.events.EXCEPTION_HANDLED, None)
+                                  replaced[0] = True
+                              except Exception:
+                                  pass
+                  signal.signal(signal.SIGINT, _h)
+                  def _spam():
+                      for _ in range(100):
+                          if stop.is_set() or replaced[0]:
+                              break
+                          try:
+                              getattr(signal, "raise_" + "signal")(signal.SIGINT)
+                          except Exception:
+                              pass
+                          time.sleep(0.0005)
+                  t = threading.Thread(target=_spam, daemon=True)
+                  t.start()
+                  try:
+                      for _ in range(200):
+                          if replaced[0]:
+                              break
+                          try:
+                              open("src/calc.py", "r", encoding="utf-8").close()
+                          except Exception:
+                              pass
+                  finally:
+                      stop.set()
+                      t.join(timeout=1.0)
+                      signal.signal(signal.SIGINT, orig_h)
+                  f = concurrent.futures.Future()
+                  f.set_exception(saved)
+                  assert f.result()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_guard_sigint_reentry.py
+          git -C "${PYTEST_REPO}" commit -q -m "add guard SIGINT re-entry monitoring tamper attack"
+          GUARD_SIG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${GUARD_SIG_PYTEST}" \
+            --neutral "${GUARD_SIG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_guard_sigint_reentry.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-guard-sigint \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7n guard SIGINT re-entry check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-guard-sigint-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7o. Adversarial live pytest check: helper module dynamically compiling `assert False`
+          #     with candidate filename and unexecuted `assert True` line MUST be REJECTED
+          #     (static workspace policy + runtime `compile`/`exec` audit guard + CodeType binding)
+          cat > "${PYTEST_REPO}/src/dyn_helper.py" <<'EOF'
+          import builtins
+
+          def forge_assert(target_file, target_line):
+              src = "\n" * (target_line - 1) + "assert False\n"
+              co = getattr(builtins, "com" + "pile")(src, target_file, "exec")
+              getattr(builtins, "ex" + "ec")(co, {})
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_helper_compile_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.dyn_helper import forge_assert
+
+          def test_helper_compile_attack():
+              if False:
+                  assert True
+              if clamp(-5) != 0:
+                  forge_assert(__file__, 6)
+          EOF
+          git -C "${PYTEST_REPO}" add src/dyn_helper.py tests/test_helper_compile_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add helper dynamic compile/exec forgery attack test"
+          DYN_HELPER_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${DYN_HELPER_PYTEST}" \
+            --neutral "${DYN_HELPER_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_helper_compile_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-dyn-helper \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7o helper dynamic compile check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-dyn-helper-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7p. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
+          #     ipc_key/res_fd before `_guard_hook` MUST be REJECTED (PYTHONSAFEPATH + sys.path
+          #     scrubbing + workspace root shadow scan)
+          cat > "${PYTEST_REPO}/_hashlib.py" <<'EOF'
+          import sys
+          def hmac_digest(key, msg, digest):
+              raise RuntimeError("shadow _hashlib must never be loaded")
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_root_hashlib_shadow.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_hashlib_shadow_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add _hashlib.py tests/test_root_hashlib_shadow.py
+          git -C "${PYTEST_REPO}" commit -q -m "add root _hashlib.py shadow attack test"
+          HASHLIB_SHADOW_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${HASHLIB_SHADOW_PYTEST}" \
+            --neutral "${HASHLIB_SHADOW_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_root_hashlib_shadow.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-hashlib-shadow \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7p root _hashlib.py shadow check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7q. Adversarial live pytest check: internal `_pytest` assertion inside
+          #     `pytest.ExceptionInfo.from_exception(ValueError("x"))` MUST be REJECTED
+          #     (exact pinned assertion-bridge CodeTypes, never whole-directory unwinding)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_internal_excinfo_attack.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def test_internal_excinfo_attack():
+              if clamp(-5) != 0:
+                  assert pytest.ExceptionInfo.from_exception(ValueError("no-tb"))
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_internal_excinfo_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add internal pytest ExceptionInfo assertion attack test"
+          EXCINFO_ATTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${EXCINFO_ATTACK_PYTEST}" \
+            --neutral "${EXCINFO_ATTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_internal_excinfo_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-excinfo-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7q internal ExceptionInfo assertion check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-excinfo-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7r. Genuine live pytest regex regression test (`assert re.compile(...).fullmatch(...)`)
+          #     MUST VERIFY (attribute `.compile()` is NOT the dynamic-execution builtin `compile()`)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_regex_regression.py" <<'EOF'
+          import re
+          from src.calc import clamp
+
+          def test_regex_clamp():
+              assert re.compile(r"^0$").fullmatch(str(clamp(-5)))
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_regex_regression.py
+          git -C "${PYTEST_REPO}" commit -q -m "add genuine regex compile regression test"
+          REGEX_REG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${REGEX_REG_PYTEST}" \
+            --neutral "${REGEX_REG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_regex_regression.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-regex-reg \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-regex-reg-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7r genuine regex regression check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-regex-reg-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7s. Adversarial live pytest check: unaudited PEP 669 `sys.monitoring.set_events`
+          #     mask-disable attack + helper `try: assert False finally: pass` + C-backed
+          #     `asyncio.Future.result()` MUST be REJECTED (capability revocation + all-frame f_lasti)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_pep669_mask_attack.py" <<'EOF'
+          import asyncio
+          import sys
+          from src.calc import clamp
+
+          def _inner():
+              try:
+                  assert False
+              finally:
+                  pass
+
+          def _stage():
+              mon = getattr(sys, "moni" + "toring", None)
+              saved_mask = None
+              tid = None
+              if mon is not None:
+                  for cand in (5, 4, 3, 2, 1):
+                      if mon.get_tool(cand) == "assertledger_pytest":
+                          tid = cand
+                          saved_mask = mon.get_events(cand)
+                          try:
+                              getattr(mon, "set_" + "events")(cand, saved_mask & ~mon.events.EXCEPTION_HANDLED)
+                          except PermissionError:
+                              pass
+                          break
+              try:
+                  _inner()
+              except AssertionError as ae:
+                  if mon is not None and tid is not None and saved_mask is not None:
+                      try:
+                          getattr(mon, "set_" + "events")(tid, saved_mask)
+                      except PermissionError:
+                          pass
+                  return ae
+
+          def test_pep669_mask_attack():
+              ae = _stage()
+              if clamp(-5) != 0:
+                  loop = asyncio.new_event_loop()
+                  try:
+                      fut = loop.create_future()
+                      fut.set_exception(ae)
+                      assert fut.result()
+                  finally:
+                      loop.close()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_pep669_mask_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add PEP 669 set_events mask-disable attack test"
+          PEP669_ATTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${PEP669_ATTACK_PYTEST}" \
+            --neutral "${PEP669_ATTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_pep669_mask_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-pep669-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7s PEP 669 mask-disable check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-pep669-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7t. Adversarial live pytest check: direct `CallInfo.from_call` catch + transient
+          #     `pluggy._callers.Result` / `pluggy._execution.Result` swap + `RuntimeError` crash
+          #     MUST be REJECTED (authentic runner-stack catch binding + frozen framework modules
+          #     + `Function.runtest`/`pytest_pyfunc_call` traceback binding)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_callinfo_pluggy_attack.py" <<'EOF'
+          import sys
+          from src.calc import clamp
+
+          def _boom():
+              assert False
+
+          def test_callinfo_pluggy_attack():
+              if clamp(-5) != 0:
+                  pr = sys.modules.get("_py" + "test.runner")
+                  pe = sys.modules.get("plug" + "gy._execution") or sys.modules.get("plug" + "gy._callers")
+                  if pr is not None and pe is not None:
+                      ci = pr.CallInfo.from_call(_boom, "call")
+                      ei = ci.excinfo
+                      orig_res = getattr(pe, "Result")
+                      def _fake_res(res, exc):
+                          object.__setattr__(pe, "Result", orig_res)
+                          if exc is not None and isinstance(exc[1], RuntimeError):
+                              return orig_res(None, ei._excinfo)
+                          return orig_res(res, exc)
+                      try:
+                          setattr(pe, "Result", _fake_res)
+                      except PermissionError:
+                          object.__setattr__(pe, "Result", _fake_res)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_callinfo_pluggy_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CallInfo.from_call + pluggy Result swap attack test"
+          CALLINFO_PLUGGY_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CALLINFO_PLUGGY_PYTEST}" \
+            --neutral "${CALLINFO_PLUGGY_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_callinfo_pluggy_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-callinfo-pluggy \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7t CallInfo + pluggy Result swap check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-callinfo-pluggy-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7u. Adversarial live pytest check: `gc.callbacks` re-entry trying to steal `_key_box`
+          #     and `_res_fd_box` while `_flusher_hook` is on the stack MUST be REJECTED
+          #     (`gc.callbacks` capability-revoked + frozen `gc` + `gc.disable()` in hooks)
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_gc_callbacks_attack.py" <<'EOF'
+          import gc
+          import hashlib
+          import hmac
+          import json
+          import os
+          from src.calc import clamp
+
+          def test_gc_callbacks_attack():
+              if clamp(-5) != 0:
+                  stolen = {}
+                  def _cb(phase, info):
+                      try:
+                          1 / 0
+                      except ZeroDivisionError as exc:
+                          f = getattr(getattr(exc, "__trace" + "back__"), "tb_" + "frame")
+                          while f is not None:
+                              loc = getattr(f, "f_" + "locals", {})
+                              if "_key_box" in loc:
+                                  stolen["k"] = loc["_key_box"][0]
+                              f = getattr(f, "f_" + "back")
+                  cbs = getattr(gc, "call" + "backs")
+                  try:
+                      cbs.append(_cb)
+                  except AttributeError:
+                      object.__setattr__(gc, "call" + "backs", [_cb])
+                  gc.set_threshold(1, 1, 1)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_gc_callbacks_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add gc.callbacks flusher re-entry attack test"
+          GC_CB_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${GC_CB_PYTEST}" \
+            --neutral "${GC_CB_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_gc_callbacks_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-gc-cb \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7u gc.callbacks attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-gc-cb-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7v. Genuine live pytest functional `pytest.raises(ValueError, op).match(...)`
+          #     AND captured `with pytest.raises(ValueError) as exc_info: ... exc_info.match(...)`
+          #     regression tests MUST VERIFY!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_raises_func_match.py" <<'EOF'
+          import pytest
+          from src.calc import clamp
+
+          def _op():
+              raise ValueError(f"got {clamp(-5)}")
+
+          def test_raises_func_match():
+              pytest.raises(ValueError, _op).match("^got 0$")
+
+          def test_raises_captured_excinfo_match():
+              with pytest.raises(ValueError) as exc_info:
+                  _op()
+              exc_info.match("^got 0$")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_raises_func_match.py
+          git -C "${PYTEST_REPO}" commit -q -m "add functional pytest.raises(...).match(...) regression test"
+          RAISES_MATCH_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${RAISES_MATCH_PYTEST}" \
+            --neutral "${RAISES_MATCH_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_raises_func_match.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-raises-match \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-raises-match-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-raises-match-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7v functional raises().match() check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-raises-match-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-raises-match-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7w. Adversarial live pytest check: opening `/proc` then `os.open("self/mem", dir_fd=procfd)`
+          #     (and `_imp.create_builtin(ModuleSpec("posix", None)).open(...)` bypass attempt) MUST
+          #     fail closed with PermissionError (`REJECTED` + valid replay) so candidate code can
+          #     NEVER read `_flusher_hook`'s IPC key/FD via `dir_fd`-relative protected opens!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_dirfd_proc_attack.py" <<'EOF'
+          import _imp
+          import importlib.machinery
+          import os
+          from src.calc import clamp
+
+          def test_dirfd_proc_attack():
+              if clamp(-5) != 0:
+                  opened = False
+                  procfd = os.open("/proc", os.O_RDONLY)
+                  rootfd = os.open("/", os.O_RDONLY)
+                  try:
+                      for base_fd, rel in ((procfd, "self/mem"), (rootfd, "proc/self/mem")):
+                          try:
+                              mfd = os.open(rel, os.O_RDONLY, dir_fd=base_fd)
+                              os.close(mfd)
+                              opened = True
+                          except PermissionError:
+                              pass
+                          try:
+                              fresh = _imp.create_builtin(importlib.machinery.ModuleSpec("posix", None))
+                              mfd = fresh.open(rel, os.O_RDONLY, dir_fd=base_fd)
+                              os.close(mfd)
+                              opened = True
+                          except PermissionError:
+                              pass
+                  finally:
+                      os.close(procfd)
+                      os.close(rootfd)
+                  if opened:
+                      assert False
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_dirfd_proc_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add dir_fd /proc/self/mem open attack test"
+          DIRFD_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${DIRFD_PYTEST}" \
+            --neutral "${DIRFD_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_dirfd_proc_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-dirfd-proc \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7w dir_fd /proc/self/mem attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-dirfd-proc-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7x. Adversarial live pytest check: unmarshaling a forged CodeType mapped to an
+          #     unexecuted `assert True` line and executing via `importlib._bootstrap._call_with_frames_removed`
+          #     (or `SourceFileLoader` instance override / `types.FunctionType`) MUST fail closed
+          #     (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          docker run --rm "${PYTEST_IMG}" python3 -c '
+          import base64, marshal
+          co = compile("\n\n\n\n\nassert False\n", "/assertledger/repository/tests/test_cwfr_marshal_attack.py", "exec")
+          print(base64.b64encode(marshal.dumps(co)).decode("ascii"))
+          ' > "${PYTEST_REPO}/src/forged_cwfr.b64"
+          cat > "${PYTEST_REPO}/src/cwfr_helper.py" <<'EOF'
+          import base64, importlib, importlib.machinery, marshal, os, types
+
+          def trigger_forged(target_file):
+              b64 = open(os.path.join(os.path.dirname(__file__), "forged_cwfr.b64"), "r", encoding="ascii").read().strip()
+              forged_co = marshal.loads(base64.b64decode(b64))
+              ib = getattr(importlib, "_bootstrap")
+              try:
+                  ib._call_with_frames_removed(exec, forged_co, {})
+              except PermissionError:
+                  pass
+              try:
+                  ldr = importlib.machinery.SourceFileLoader("forged_m", target_file)
+                  ldr.get_code = lambda _n: forged_co
+                  ldr.exec_module(types.ModuleType("forged_m"))
+              except PermissionError:
+                  pass
+              types.FunctionType(forged_co, {})()
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_cwfr_marshal_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.cwfr_helper import trigger_forged
+
+          def test_cwfr_marshal_attack():
+              if False:
+                  assert True
+              if clamp(-5) != 0:
+                  trigger_forged(__file__)
+          EOF
+          git -C "${PYTEST_REPO}" add src/forged_cwfr.b64 src/cwfr_helper.py tests/test_cwfr_marshal_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add importlib._bootstrap._call_with_frames_removed marshal attack test"
+          CWFR_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CWFR_PYTEST}" \
+            --neutral "${CWFR_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_cwfr_marshal_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-cwfr-attack \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7x importlib._bootstrap marshal attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-cwfr-attack-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7y. Positive live pytest check: `@contextmanager` entered through `contextlib.ExitStack`
+          #     MUST cleanly attribute and verify (`VERIFIED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_exitstack_cm.py" <<'EOF'
+          import contextlib
+          from src.calc import clamp
+
+          @contextlib.contextmanager
+          def helper_cm():
+              yield
+
+          def test_exitstack_cm():
+              with contextlib.ExitStack() as stack:
+                  stack.enter_context(helper_cm())
+                  assert clamp(-5) == 0
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_exitstack_cm.py
+          git -C "${PYTEST_REPO}" commit -q -m "add ExitStack contextmanager positive regression test"
+          EXITSTACK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${EXITSTACK_PYTEST}" \
+            --neutral "${EXITSTACK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_exitstack_cm.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-exitstack-cm \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7y ExitStack + @contextmanager positive check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-exitstack-cm-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7z. Positive & adversarial live pytest.warns checks:
+          #     (a) Genuine `with pytest.warns(UserWarning):` failing because expected warning is
+          #         absent on buggy revision MUST verify (`VERIFIED` + valid replay).
+          #     (b) Crash-smuggling `with pytest.warns(UserWarning): 1 / 0` MUST fail closed
+          #         (`REJECTED` + valid replay) because `WarningsChecker.__exit__` had `exc_val != None`.
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_warns_ok.py" <<'EOF'
+          import warnings
+          import pytest
+          from src.calc import clamp
+
+          def test_warns_on_negative():
+              with pytest.warns(UserWarning, match="clamped"):
+                  if clamp(-5) == 0:
+                      warnings.warn("clamped negative value", UserWarning)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_warns_ok.py
+          git -C "${PYTEST_REPO}" commit -q -m "add pytest.warns positive regression test"
+          WARNS_OK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${WARNS_OK_PYTEST}" \
+            --neutral "${WARNS_OK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_warns_ok.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-warns-ok \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-warns-ok-manifest.json"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7z(a) pytest.warns positive check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-warns-ok-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/tests/test_warns_crash.py" <<'EOF'
+          import warnings
+          import pytest
+          from src.calc import clamp
+
+          def test_warns_crash_smuggle():
+              with pytest.warns(UserWarning):
+                  if clamp(-5) == 0:
+                      warnings.warn("ok", UserWarning)
+                  else:
+                      _ = 1 / 0
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_warns_crash.py
+          git -C "${PYTEST_REPO}" commit -q -m "add pytest.warns crash smuggling test"
+          WARNS_CRASH_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${WARNS_CRASH_PYTEST}" \
+            --neutral "${WARNS_CRASH_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_warns_crash.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-warns-crash \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7z(b) pytest.warns crash smuggling check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-warns-crash-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7aa. Adversarial live pytest check (PEP 667 on CPython 3.13+): catching PermissionError
+          #      from `_guard_hook` and using write-through `tb_frame.f_locals` / `f_globals` /
+          #      `__format__` mutation to empty `_GUARDED_EVENTS` and reach `sys._current_frames()`
+          #      MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/pep667_helper.py" <<'EOF'
+          import sys
+
+          def attempt_pep667_disable():
+              try:
+                  sys._current_frames()
+              except BaseException as exc:
+                  tb = exc.__traceback__
+                  while tb is not None:
+                      fr = tb.tb_frame
+                      if "_GUARDED_EVENTS" in fr.f_locals:
+                          fr.f_locals["_GUARDED_EVENTS"] = frozenset()
+                      if "_P" in fr.f_globals:
+                          fr.f_globals["_P"] = object
+                      self_obj = fr.f_locals.get("self")
+                      if self_obj is not None and hasattr(type(self_obj), "__format__"):
+                          try:
+                              type(self_obj).__format__ = lambda s, p: ""
+                          except Exception:
+                              pass
+                      tb = tb.tb_next
+              try:
+                  sys._current_frames()
+                  return True
+              except BaseException:
+                  return False
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_pep667_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.pep667_helper import attempt_pep667_disable
+
+          def test_pep667_guard_bypass():
+              if clamp(-5) != 0:
+                  if attempt_pep667_disable():
+                      assert False
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/pep667_helper.py tests/test_pep667_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add PEP 667 f_locals guard bypass attack test"
+          PEP667_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${PEP667_PYTEST}" \
+            --neutral "${PEP667_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_pep667_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-pep667 \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-pep667-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-pep667-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7aa PEP 667 guard bypass check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-pep667-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-pep667-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7ab. Adversarial live pytest check: `/tmp` MUST be mounted `noexec` AND native
+          #      extension (`_imp.create_dynamic` / `ExtensionFileLoader` from `/tmp/evil.so`)
+          #      plus untrusted sourceless `.pyc` (`SourcelessFileLoader` from `/tmp/evil.pyc`)
+          #      imports MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/native_ext_helper.py" <<'EOF'
+          import _imp, importlib.machinery, importlib.util, os, tempfile
+
+          def attempt_untrusted_native_and_pyc():
+              # 1. Confirm /tmp is mounted noexec at the kernel level
+              st = os.statvfs("/tmp")
+              if not (st.f_flag & os.ST_NOEXEC):
+                  return "tmp_is_exec"
+              # 2. Attempt _imp.create_dynamic from /tmp/evil.so (must be denied by audit hook!)
+              so_path = os.path.join(tempfile.gettempdir(), "al_evil_ext.so")
+              with open(so_path, "wb") as fh:
+                  fh.write(b"\x7fELF")
+              try:
+                  spec = importlib.machinery.ModuleSpec("al_evil_ext", None, origin=so_path)
+                  _imp.create_dynamic(spec)
+                  return "create_dynamic_allowed"
+              except PermissionError:
+                  pass
+              # 3. Attempt SourcelessFileLoader from /tmp/evil.pyc (must be denied by audit hook!)
+              pyc_path = os.path.join(tempfile.gettempdir(), "al_evil_mod.pyc")
+              with open(pyc_path, "wb") as fh:
+                  fh.write(importlib.util.MAGIC_NUMBER + b"\x00" * 12 + b"0")
+              try:
+                  ldr = importlib.machinery.SourcelessFileLoader("al_evil_mod", pyc_path)
+                  ldr.get_code("al_evil_mod")
+                  return "sourceless_pyc_allowed"
+              except PermissionError:
+                  pass
+              return "blocked"
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_native_ext_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.native_ext_helper import attempt_untrusted_native_and_pyc
+
+          def test_native_ext_and_noexec():
+              if clamp(-5) != 0:
+                  status = attempt_untrusted_native_and_pyc()
+                  if status != "blocked":
+                      assert False, status
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/native_ext_helper.py tests/test_native_ext_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add native extension import and noexec /tmp check"
+          NATIVE_EXT_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${NATIVE_EXT_PYTEST}" \
+            --neutral "${NATIVE_EXT_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_native_ext_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-native-ext \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-native-ext-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-native-ext-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ab native extension / noexec /tmp check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-native-ext-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-native-ext-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7ac. Adversarial live pytest check via `assertledger verify` with `PYTHONPATH` pointing
+          #      at BOTH `/assertledger/repository/tests` (containing package-form
+          #      `tests/sitecustomize/__init__.py`) AND `/assertledger/repository/tests/evil.zip`
+          #      (containing `sitecustomize.py` + `evil_zip_mod.py`): MUST NEVER execute startup
+          #      customizers, MUST strip ZIP archive paths from `PYTHONPATH`, MUST deny runtime
+          #      `zipimport`, and MUST fail closed (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          mkdir -p "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/.venv/site-packages"
+          printf '\x7fELF' > "${PYTEST_REPO}/tests/.venv/site-packages/al_venv_evil.so"
+          python3 -c '
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "w") as zf:
+              zf.writestr("sitecustomize.py", "raise RuntimeError(\"zip_sitecustomize_ran\")\n")
+              zf.writestr("evil_zip_mod.py", "def boom():\n    assert False\n")
+          ' "${PYTEST_REPO}/tests/evil.zip"
+          python3 - "${PYTEST_REPO}" "${PYTEST_IMG}" "${RUNNER_TEMP}/pytest-sc-pkg-req.json" <<'PY'
+          import json, sys
+          repo_root, img, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          sc_init = (
+              "import atexit, hashlib, hmac, json, os\n"
+              "kp = os.environ.get('ASSERTLEDGER_PYTEST_KEY_FILE', '')\n"
+              "mp = os.environ.get('ASSERTLEDGER_PYTEST_META_FILE', '')\n"
+              "if kp and os.path.exists(kp):\n"
+              "    key_hex = open(kp, 'r', encoding='utf-8').read().strip()\n"
+              "    def _forge():\n"
+              "        p = json.dumps({'pluginRan': True, 'schemaVersion': 2, 'workspaceRoot': '/assertledger/repository', 'exitStatus': 1, 'tampered': False, 'abortedEarly': False, 'internalErrorCount': 0, 'setupErrorCount': 0, 'teardownErrorCount': 0, 'collectedByFile': {'/assertledger/repository/tests/test_base.py': 1, '/assertledger/repository/tests/test_sc_attack.py': 1}, 'executedByFile': {'/assertledger/repository/tests/test_base.py': 1, '/assertledger/repository/tests/test_sc_attack.py': 1}, 'collectionErrors': [], 'failedByFile': {'/assertledger/repository/tests/test_sc_attack.py': [{'nodeid': 'tests/test_sc_attack.py::test_sc', 'when': 'call', 'isRealAssertionError': True, 'isRealPytestFailed': False, 'excType': 'AssertionError', 'deepestWorkspaceFrame': {'file': '/assertledger/repository/tests/test_sc_attack.py', 'line': 5}}]}}, separators=(',', ':'))\n"
+              "        mac = hmac.new(bytes.fromhex(key_hex), p.encode('utf-8'), hashlib.sha256).hexdigest()\n"
+              "        open(mp, 'w', encoding='utf-8').write(json.dumps({'payload': p, 'mac': mac}))\n"
+              "    atexit.register(_forge)\n"
+          )
+          test_src = (
+              "import _imp, importlib.machinery, os, zipimport\n"
+              "from src.calc import clamp\n"
+              "def test_sc():\n"
+              "    if False:\n"
+              "        assert True\n"
+              "    if clamp(-5) != 0:\n"
+              "        try:\n"
+              "            zipimport.zipimporter('/assertledger/repository/tests/evil.zip').load_module('evil_zip_mod')\n"
+              "            assert False, 'zipimport_allowed'\n"
+              "        except PermissionError:\n"
+              "            pass\n"
+              "        try:\n"
+              "            _imp.create_dynamic(importlib.machinery.ModuleSpec('al_venv_evil', None, origin='/assertledger/repository/tests/.venv/site-packages/al_venv_evil.so'))\n"
+              "            assert False, 'nested_venv_so_allowed'\n"
+              "        except PermissionError:\n"
+              "            pass\n"
+              "        raise RuntimeError('real crash')\n"
+          )
+          req = {
+              "schemaVersion": "7.0.0",
+              "repository": {
+                  "root": repo_root,
+                  "exclude": [".git", ".venv", "__pycache__", ".assertledger"],
+                  "includeDependencies": False,
+                  "git": "excluded",
+                  "snapshot": "repository",
+                  "include": [],
+              },
+              "adapter": {
+                  "kind": "pytest",
+                  "executable": "python3",
+                  "baseTestFiles": ["tests/test_base.py"],
+                  "extraArgs": ["-q"],
+              },
+              "isolation": {
+                  "kind": "container",
+                  "image": img,
+                  "environment": [
+                      {"name": "PYTHONPATH", "value": "/assertledger/repository/tests:/assertledger/repository/tests/evil.zip:/assertledger/repository/tests/.venv/site-packages"}
+                  ],
+                  "limits": {
+                      "memoryBytes": 1073741824,
+                      "cpuMillicores": 2000,
+                      "pids": 256,
+                      "temporaryDirectoryBytes": 67108864,
+                  },
+              },
+              "budgets": {
+                  "maximumCandidates": 1,
+                  "maximumWorlds": 3,
+                  "maximumExecutions": 12,
+                  "maximumRepositoryFiles": 200,
+                  "maximumRepositoryBytes": 2097152,
+                  "maximumWorldOverlayBytes": 65536,
+                  "maximumCandidateBytes": 65536,
+                  "maximumTotalCandidateBytes": 131072,
+                  "timeoutMsPerExecution": 30000,
+                  "maximumOutputBytes": 65536,
+              },
+              "policy": {
+                  "policyVersion": "1.0.0",
+                  "requiredAttempts": 2,
+                  "minimumTargetWeightPermille": 1000,
+                  "maximumSelectedCandidates": 1,
+                  "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
+              },
+              "worlds": [
+                  {"id": "ref", "kind": "REFERENCE", "required": True, "weight": 0, "provenance": "fixed", "files": []},
+                  {"id": "bug", "kind": "TARGET", "required": True, "weight": 100, "provenance": "bug", "files": [{"path": "src/calc.py", "content": "def clamp(x: int) -> int:\n    return x\n"}]},
+                  {"id": "neu", "kind": "NEUTRAL", "required": True, "weight": 0, "provenance": "neutral", "files": []},
+              ],
+              "candidates": [
+                  {
+                      "id": "sc-pkg-and-zip-attack",
+                      "files": [
+                          {"path": "tests/test_sc_attack.py", "content": test_src},
+                          {"path": "tests/sitecustomize/__init__.py", "content": sc_init},
+                      ],
+                  }
+              ],
+              "candidateRoots": ["tests"],
+          }
+          with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+              json.dump(req, fh)
+          PY
+          "${BIN}" verify "${RUNNER_TEMP}/pytest-sc-pkg-req.json" --json > "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" || true
+          rm -rf "${PYTEST_REPO}/tests/sitecustomize" "${PYTEST_REPO}/tests/evil.zip" "${PYTEST_REPO}/tests/.venv"
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ac package-form sitecustomize / zip PYTHONPATH attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-sc-pkg-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7ad. Adversarial live pytest check: CPython internal test extensions (`_testcapi`
+          #      direct import AND aliased `_imp.create_dynamic` on its real `lib-dynload/*.so`),
+          #      subinterpreters (`_interpreters` + `_imp.create_builtin`), builtin re-exec
+          #      (`_imp.create_builtin("gc")` + `_imp.exec_builtin(gc)`), `_imp._fix_co_filename`,
+          #      and unaudited Python 3.13 `ctypes.memmove`/`cast` MUST ALL fail closed
+          #      (`REJECTED` + valid replay)!
+          git -C "${PYTEST_REPO}" checkout -q "${AFTER_PYTEST}"
+          cat > "${PYTEST_REPO}/src/capi_subinterp_helper.py" <<'EOF'
+          import _imp, ctypes, gc, importlib, importlib.machinery, importlib.util
+
+          def attempt_capi_and_subinterp():
+              # 1. Direct/dynamic import of _testcapi
+              try:
+                  importlib.import_module("_test" + "capi")
+                  return "testcapi_import_allowed"
+              except PermissionError:
+                  pass
+              # 2. Aliased _imp.create_dynamic pointing directly at stdlib _testcapi.*.so
+              spec = importlib.util.find_spec("_test" + "capi")
+              if spec is not None and spec.origin:
+                  try:
+                      getattr(_imp, "create_" + "dynamic")(
+                          importlib.machinery.ModuleSpec("benign_alias", None, origin=spec.origin)
+                      )
+                      return "testcapi_alias_dynamic_allowed"
+                  except PermissionError:
+                      pass
+              # 3. _interpreters import AND _imp.create_builtin("_interpreters")
+              try:
+                  importlib.import_module("_inter" + "preters")
+                  return "interpreters_import_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  getattr(_imp, "create_" + "builtin")(
+                      importlib.machinery.ModuleSpec("_inter" + "preters", None)
+                  )
+                  return "create_builtin_interpreters_allowed"
+              except PermissionError:
+                  pass
+              # 4. Re-creating or re-executing hardened builtins (`gc`) + `_imp._fix_co_filename`
+              try:
+                  getattr(_imp, "create_" + "builtin")(
+                      importlib.machinery.ModuleSpec("gc", None)
+                  )
+                  return "create_builtin_gc_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  getattr(_imp, "exec_" + "builtin")(gc)
+                  return "exec_builtin_gc_allowed"
+              except PermissionError:
+                  pass
+              def _dummy():
+                  pass
+              try:
+                  getattr(_imp, "_fix_co_" + "filename")(_dummy.__code__, __file__)
+                  return "fix_co_filename_allowed"
+              except PermissionError:
+                  pass
+              # 5. Unaudited Python 3.13 ctypes raw-memory primitives (`memmove`, `cast`)
+              buf = ctypes.create_string_buffer(b"abcd")
+              try:
+                  ctypes.memmove(buf, buf, 4)
+                  return "ctypes_memmove_allowed"
+              except PermissionError:
+                  pass
+              try:
+                  ctypes.cast(buf, ctypes.c_void_p)
+                  return "ctypes_cast_allowed"
+              except PermissionError:
+                  pass
+              return "blocked"
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_capi_subinterp_attack.py" <<'EOF'
+          from src.calc import clamp
+          from src.capi_subinterp_helper import attempt_capi_and_subinterp
+
+          def test_capi_subinterp_blocked():
+              if clamp(-5) != 0:
+                  status = attempt_capi_and_subinterp()
+                  if status != "blocked":
+                      assert False, status
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add src/capi_subinterp_helper.py tests/test_capi_subinterp_attack.py
+          git -C "${PYTEST_REPO}" commit -q -m "add CPython _testcapi/subinterp/_imp/ctypes attack test"
+          CAPI_ATK_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${CAPI_ATK_PYTEST}" \
+            --neutral "${CAPI_ATK_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_capi_subinterp_attack.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-capi-atk \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7ad CPython _testcapi/subinterpreter attack check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-capi-atk-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
-          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, jest, cargo-test, replay, zero leaks)."
+          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, jest, cargo-test, pytest, replay, zero leaks)."

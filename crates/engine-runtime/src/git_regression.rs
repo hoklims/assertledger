@@ -1361,11 +1361,14 @@ pub fn validate_git_regression_test_paths(
     for path in std::iter::once(test).chain(extra_tests.iter().map(String::as_str)) {
         let safe = assert_safe_relative_path(path, &[".".to_string()])?;
         if ![
-            ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".rs",
+            ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".rs", ".py",
         ]
         .iter()
         .any(|ext| safe.ends_with(ext))
         {
+            return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+        }
+        if safe.ends_with(".py") && !crate::pytest_guard::is_python_test_path(Path::new(&safe)) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
         if !keys.insert(portable_path_key(&safe)?) {
@@ -1374,6 +1377,9 @@ pub fn validate_git_regression_test_paths(
         tests.push(safe);
     }
     if tests.iter().any(|p| p.ends_with(".rs")) && tests.iter().any(|p| !p.ends_with(".rs")) {
+        return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+    }
+    if tests.iter().any(|p| p.ends_with(".py")) && tests.iter().any(|p| !p.ends_with(".py")) {
         return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
     }
     Ok(tests)
@@ -1413,6 +1419,9 @@ fn explicit_git_regression_test_adapter_kind(
     if path.ends_with(".rs") {
         return Some("cargo-test");
     }
+    if path.ends_with(".py") {
+        return Some("pytest");
+    }
     if let Some(source) = source
         && let Ok(specs) =
             assertledger_engine::test_closure::init_javascript_module_specifiers(source, path)
@@ -1437,6 +1446,7 @@ fn default_git_regression_adapter_kind(configured: Option<&str>) -> &'static str
         Some("jest") => "jest",
         Some("bun-test") => "bun-test",
         Some("cargo-test") => "cargo-test",
+        Some("pytest") => "pytest",
         _ => "node-test",
     }
 }
@@ -2289,6 +2299,9 @@ pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
     if lower.ends_with(".rs") {
         return dir_segments.contains(&"tests");
     }
+    if lower.ends_with(".py") {
+        return crate::pytest_guard::is_python_test_path(Path::new(&norm));
+    }
     let is_js_ts = lower.ends_with(".js")
         || lower.ends_with(".jsx")
         || lower.ends_with(".mjs")
@@ -2916,6 +2929,10 @@ fn append_git_regression_limitations(
             "Git regression qualification used the native Jest adapter on committed revisions."
                 .to_string()
         }
+        "pytest" => {
+            "Git regression qualification used the native pytest adapter on committed revisions."
+                .to_string()
+        }
         "bun-test" => {
             "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies."
                 .to_string()
@@ -3181,6 +3198,25 @@ fn append_inline_rust_world_overlays(
     Ok(())
 }
 
+fn resolve_git_regression_pytest_executable(
+    configured_pytest_exec: Option<&str>,
+    is_container: bool,
+) -> &str {
+    if is_container {
+        match configured_pytest_exec {
+            Some("python" | "python3") | None => "python3",
+            Some(other) => other,
+        }
+    } else if cfg!(windows) {
+        match configured_pytest_exec {
+            Some("python3") | None => "python",
+            Some(other) => other,
+        }
+    } else {
+        configured_pytest_exec.unwrap_or("python3")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_git_regression_campaign_request(
     snapshot: &Path,
@@ -3189,8 +3225,9 @@ fn build_git_regression_campaign_request(
     cargo_base_test_names: &[String],
     effective_cargo_package: Option<&str>,
     configured_cargo_test_target: Option<&str>,
-    configured_cargo_extra_args: Option<&[String]>,
+    configured_extra_args: Option<&[String]>,
     configured_vitest_config: Option<&str>,
+    configured_pytest_exec: Option<&str>,
     container_cfg: Option<&ResolvedContainerCfg>,
     limits: &ContainerLimits,
     effective_candidate_roots: &[String],
@@ -3210,6 +3247,7 @@ fn build_git_regression_campaign_request(
     let is_vitest = adapter == "vitest";
     let is_jest = adapter == "jest";
     let is_bun_test = adapter == "bun-test";
+    let is_pytest = adapter == "pytest";
     let is_container = container_cfg.is_some();
 
     let adapter_value = if is_cargo_test {
@@ -3223,7 +3261,18 @@ fn build_git_regression_campaign_request(
         if let Some(t) = configured_cargo_test_target {
             m.insert("testTarget".to_string(), json!(t));
         }
-        if let Some(extra) = configured_cargo_extra_args {
+        if let Some(extra) = configured_extra_args {
+            m.insert("extraArgs".to_string(), json!(extra));
+        }
+        Value::Object(m)
+    } else if is_pytest {
+        let py_exec =
+            resolve_git_regression_pytest_executable(configured_pytest_exec, is_container);
+        let mut m = serde_json::Map::new();
+        m.insert("kind".to_string(), json!("pytest"));
+        m.insert("executable".to_string(), json!(py_exec));
+        m.insert("baseTestFiles".to_string(), json!(base_tests));
+        if let Some(extra) = configured_extra_args {
             m.insert("extraArgs".to_string(), json!(extra));
         }
         Value::Object(m)
@@ -3265,6 +3314,14 @@ fn build_git_regression_campaign_request(
                 "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"
             ],
         })
+    } else if is_pytest {
+        json!({
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": [
+                "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "VIRTUAL_ENV", "PYTHONPATH"
+            ],
+        })
     } else if is_bun_test || is_vitest || is_jest {
         json!({
             "kind": "trusted-local",
@@ -3281,7 +3338,16 @@ fn build_git_regression_campaign_request(
         })
     };
 
-    let repository_value = if is_jest {
+    let repository_value = if is_pytest {
+        json!({
+            "root": snapshot.to_string_lossy(),
+            "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target", ".venv", "__pycache__", ".pytest_cache"],
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": [],
+        })
+    } else if is_jest {
         json!({
             "root": snapshot.to_string_lossy(),
             "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
@@ -3298,7 +3364,7 @@ fn build_git_regression_campaign_request(
     };
 
     Ok(json!({
-        "schemaVersion": if is_jest { "7.0.0" } else if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
+        "schemaVersion": if is_jest || is_pytest { "7.0.0" } else if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
         "repository": repository_value,
         "adapter": adapter_value,
         "isolation": isolation_value,
@@ -3376,6 +3442,28 @@ fn build_git_regression_campaign_request(
     }))
 }
 
+fn configured_adapter_extra_args(
+    configured_adapter_obj: Option<&Value>,
+    adapter: &str,
+) -> Option<Vec<String>> {
+    if !matches!(adapter, "cargo-test" | "pytest") {
+        return None;
+    }
+    configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some(adapter))
+        .and_then(|a| a.get("extraArgs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+}
+
 fn configured_js_runner_config(
     configured_adapter_obj: Option<&Value>,
     adapter: &str,
@@ -3417,11 +3505,19 @@ async fn execute_git_regression_in_snapshot(
     let is_vitest = adapter == "vitest";
     let is_jest = adapter == "jest";
     let is_bun_test = adapter == "bun-test";
+    let is_pytest = adapter == "pytest";
 
     let mut total_written = write_revision(snapshot_entries.values().copied(), snapshot)?;
     write_inline_rust_snapshot_hosts(snapshot, inline_rust_plans, &mut total_written)?;
 
     let configured_vitest_config = configured_js_runner_config(configured_adapter_obj, adapter);
+    let configured_pytest_exec = configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("pytest"))
+        .and_then(|a| a.get("executable"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let configured_cargo_package = configured_adapter_obj
         .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
         .and_then(|a| a.get("package"))
@@ -3436,19 +3532,7 @@ async fn execute_git_regression_in_snapshot(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let configured_cargo_extra_args: Option<Vec<String>> = configured_adapter_obj
-        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
-        .and_then(|a| a.get("extraArgs"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect::<Vec<_>>()
-        })
-        .filter(|v| !v.is_empty());
+    let configured_extra_args = configured_adapter_extra_args(configured_adapter_obj, adapter);
 
     if !is_vitest
         && !is_jest
@@ -3483,7 +3567,7 @@ async fn execute_git_regression_in_snapshot(
 
     let default_timeout_ms: u64 = if is_cargo_test {
         120_000
-    } else if inputs.container_cfg.is_some() || is_vitest || is_jest {
+    } else if inputs.container_cfg.is_some() || is_vitest || is_jest || is_pytest {
         30_000
     } else {
         15_000
@@ -3503,7 +3587,7 @@ async fn execute_git_regression_in_snapshot(
     let inferred_cargo_package: Option<String> = if is_cargo_test
         && configured_cargo_package.is_none()
         && configured_cargo_test_target.is_none()
-        && !cargo_extra_args_forbid_package_inference(configured_cargo_extra_args.as_deref())
+        && !cargo_extra_args_forbid_package_inference(configured_extra_args.as_deref())
     {
         let mut selected_paths: Vec<String> = Vec::with_capacity(
             inputs.tests.len() + effective_candidate_roots.len() + inputs.base_tests.len(),
@@ -3537,8 +3621,9 @@ async fn execute_git_regression_in_snapshot(
         &cargo_base_test_names,
         effective_cargo_package,
         configured_cargo_test_target.as_deref(),
-        configured_cargo_extra_args.as_deref(),
+        configured_extra_args.as_deref(),
         configured_vitest_config.as_deref(),
+        configured_pytest_exec.as_deref(),
         inputs.container_cfg.as_ref(),
         &limits,
         effective_candidate_roots,
@@ -3578,7 +3663,7 @@ async fn execute_git_regression_in_snapshot(
     let verify_opts = VerifyCampaignOptions {
         container_runtime_command: rt_cmd,
         container_transport: rt_transport,
-        vitest_dependency_root: if is_vitest || is_jest {
+        vitest_dependency_root: if is_vitest || is_jest || is_pytest {
             Some(inputs.repository.clone())
         } else {
             None
@@ -3823,6 +3908,7 @@ async fn qualify(
         configured_adapter.as_deref(),
     )?;
     let allow_js_runtime_deps = matches!(adapter, "vitest" | "jest");
+    let is_pytest = adapter == "pytest";
 
     let selected: HashSet<&str> = inputs.tests.iter().map(String::as_str).collect();
     let snapshot_entries: IndexMap<&str, &GitTreeEntry> = reference
@@ -3840,7 +3926,7 @@ async fn qualify(
             .keys()
             .any(|p| !selected.contains(p.as_str()) && !snapshot_entries.contains_key(p.as_str()))
     });
-    if !is_cargo_test {
+    if !is_cargo_test && !is_pytest {
         assert_package_boundary(&revisions, allow_js_runtime_deps, topology_changed)?;
     }
 
@@ -4284,6 +4370,31 @@ mod second {
             configured_js_runner_config(Some(&jest_cfg), "node-test"),
             None
         );
+
+        let cargo_cfg = json!({
+            "kind": "cargo-test",
+            "extraArgs": ["--release"]
+        });
+        let pytest_cfg = json!({
+            "kind": "pytest",
+            "extraArgs": ["-v", "--strict-markers"]
+        });
+        assert_eq!(
+            configured_adapter_extra_args(Some(&cargo_cfg), "cargo-test"),
+            Some(vec!["--release".to_string()])
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&cargo_cfg), "pytest"),
+            None
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&pytest_cfg), "pytest"),
+            Some(vec!["-v".to_string(), "--strict-markers".to_string()])
+        );
+        assert_eq!(
+            configured_adapter_extra_args(Some(&pytest_cfg), "cargo-test"),
+            None
+        );
     }
 
     #[test]
@@ -4347,5 +4458,36 @@ mod second {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_git_regression_test_paths_aligns_python_test_filenames() {
+        for accepted in [
+            "test.py",
+            "testCalculator.py",
+            "TestCalculator.py",
+            "test_calc.py",
+            "calc_test.py",
+            "tests/spec.py",
+        ] {
+            assert!(
+                validate_git_regression_test_paths(accepted, &[]).is_ok(),
+                "expected check --test to accept {accepted}"
+            );
+        }
+        for rejected in [
+            "src/calc.py",
+            "src/testimonial.py",
+            "conftest.py",
+            "tests/conftest.py",
+            "tests/__init__.py",
+            "setup.py",
+        ] {
+            assert_eq!(
+                validate_git_regression_test_paths(rejected, &[]).unwrap_err(),
+                "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED",
+                "expected check --test to reject {rejected}"
+            );
+        }
     }
 }

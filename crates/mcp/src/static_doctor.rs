@@ -219,7 +219,9 @@ fn init_terminal_result(
         .and_then(Value::as_str);
     let pm = detections.get("packageManager").and_then(Value::as_str);
     let fw = detections.get("framework").and_then(Value::as_str);
-    let schema_ver = if allow_v4_ecosystems && rec == Some("jest") {
+    let schema_ver = if allow_v4_ecosystems
+        && (matches!(rec, Some("jest" | "pytest")) || fw == Some("pytest"))
+    {
         "5.0.0"
     } else if allow_v4_ecosystems
         && (matches!(rec, Some("cargo-test" | "vitest"))
@@ -296,10 +298,17 @@ fn is_js_ts_test_source(file: &str) -> bool {
     let Some((stem, ext)) = base.rsplit_once('.') else {
         return false;
     };
-    if !is_js_ts_ext(ext) && ext != "py" {
+    if ext == "py" {
+        return init_python_test_source(file) && !base.to_ascii_lowercase().ends_with("_test.py");
+    }
+    if !is_js_ts_ext(ext) {
         return false;
     }
     stem.starts_with("test") || stem.ends_with(".test") || stem.ends_with(".spec")
+}
+
+fn init_python_test_source(file: &str) -> bool {
+    assertledger_engine_runtime::pytest_verify::is_python_test_filename(Path::new(file))
 }
 
 fn init_node_test_source(file: &str) -> bool {
@@ -329,6 +338,10 @@ fn is_v5_jsx_test_source(file: &str) -> bool {
         return false;
     };
     stem_path.ends_with(".test") || stem_path.ends_with(".spec")
+}
+
+fn is_v5_py_test_source(file: &str) -> bool {
+    init_python_test_source(file)
 }
 
 fn init_jest_test_source(file: &str) -> bool {
@@ -370,7 +383,9 @@ fn init_evidence_kind_for_tier(
     if init_ci_provider(file).is_some() {
         return Some("CI_CONFIG");
     }
-    if is_js_ts_test_source(file) || (allow_v5_test_sources && is_v5_jsx_test_source(file)) {
+    if is_js_ts_test_source(file)
+        || (allow_v5_test_sources && (is_v5_jsx_test_source(file) || is_v5_py_test_source(file)))
+    {
         return Some("TEST_SOURCE");
     }
     None
@@ -993,6 +1008,53 @@ fn detect_package_manager(
         })
 }
 
+fn collect_file_framework_facts(
+    scanned: &ScannedInventory,
+    allow_v4_ecosystems: bool,
+    record_fw: &mut impl FnMut(&str, &str),
+) {
+    for file in &scanned.in_scope_files {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        let base_lower = base.to_ascii_lowercase();
+        if base.starts_with("jest.config.") {
+            record_fw("jest", file);
+            continue;
+        }
+        if base.starts_with("vitest.config.") {
+            record_fw("vitest", file);
+            continue;
+        }
+        if matches!(base_lower.as_str(), "pytest.ini" | "conftest.py") {
+            record_fw("pytest", file);
+            continue;
+        }
+        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
+            != Some("TEST_SOURCE")
+        {
+            continue;
+        }
+        if let Some(specs) = scanned.test_specifiers.get(file) {
+            if specs.iter().any(|s| s == "node:test") {
+                record_fw("node:test", file);
+            }
+            if specs
+                .iter()
+                .any(|s| s == "vitest" || s.starts_with("@vitest/"))
+            {
+                record_fw("vitest", file);
+            }
+            if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
+                record_fw("jest", file);
+            }
+            if specs.iter().any(|s| s == "bun:test") {
+                record_fw("bun:test", file);
+            }
+        } else if init_python_test_source(file) {
+            record_fw("pytest", file);
+        }
+    }
+}
+
 fn collect_framework_facts(
     scanned: &ScannedInventory,
     package_doc: Option<&Map<String, Value>>,
@@ -1025,45 +1087,7 @@ fn collect_framework_facts(
         }
     }
 
-    for file in &scanned.in_scope_files {
-        let base = file.rsplit('/').next().unwrap_or(file);
-        if base.starts_with("jest.config.") {
-            record_fw("jest", file);
-            continue;
-        }
-        if base.starts_with("vitest.config.") {
-            record_fw("vitest", file);
-            continue;
-        }
-        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
-            != Some("TEST_SOURCE")
-        {
-            continue;
-        }
-        let lower = file.to_ascii_lowercase();
-        if let Some(specs) = scanned.test_specifiers.get(file) {
-            if specs.iter().any(|s| s == "node:test") {
-                record_fw("node:test", file);
-            }
-            if specs
-                .iter()
-                .any(|s| s == "vitest" || s.starts_with("@vitest/"))
-            {
-                record_fw("vitest", file);
-            }
-            if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
-                record_fw("jest", file);
-            }
-            if specs.iter().any(|s| s == "bun:test") {
-                record_fw("bun:test", file);
-            }
-        } else if lower.ends_with(".py") {
-            let base = lower.rsplit('/').next().unwrap_or(&lower);
-            if base.starts_with("test") {
-                record_fw("pytest", file);
-            }
-        }
-    }
+    collect_file_framework_facts(scanned, allow_v4_ecosystems, &mut record_fw);
 
     if let Some(script) = test_script {
         for (needle, fw) in [
@@ -1555,6 +1579,26 @@ fn resolve_adapter_plan(
                 )
             }
         }
+        "pytest" if options.allow_v4_ecosystems => {
+            let files: Vec<String> = scanned
+                .in_scope_files
+                .iter()
+                .filter(|f| init_python_test_source(f))
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                (None, "unavailable")
+            } else {
+                (
+                    Some(json!({
+                        "kind": "pytest",
+                        "executable": if cfg!(windows) { "python" } else { "python3" },
+                        "baseTestFiles": files,
+                    })),
+                    "pytest",
+                )
+            }
+        }
         _ => (None, "unavailable"),
     };
 
@@ -1592,7 +1636,10 @@ struct InitArtifactInputs<'a> {
 
 fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitArtifacts, String> {
     let schema_ver = if inputs.allow_v4_ecosystems
-        && inputs.adapter_val.get("kind").and_then(Value::as_str) == Some("jest")
+        && (matches!(
+            inputs.adapter_val.get("kind").and_then(Value::as_str),
+            Some("jest" | "pytest")
+        ) || inputs.framework == "pytest")
     {
         "5.0.0"
     } else if inputs.allow_v4_ecosystems
@@ -1890,7 +1937,8 @@ fn build_init_reason_codes(
     }
     if adapter_missing {
         let is_built_in = matches!(framework, "node:test" | "bun:test")
-            || (allow_v4_ecosystems && matches!(framework, "vitest" | "jest" | "cargo:test"));
+            || (allow_v4_ecosystems
+                && matches!(framework, "vitest" | "jest" | "cargo:test" | "pytest"));
         let code = if is_built_in {
             "BASE_TEST_FILES_UNAVAILABLE"
         } else {
@@ -2155,5 +2203,138 @@ mod tests {
         assert_eq!(conflict["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn plan_repository_init_emits_v5_pytest_config_and_preserves_mixed_language_conflict() {
+        let py_repo = temp_repo("python-uv-pytest");
+        fs::create_dir_all(py_repo.join("src")).unwrap();
+        fs::create_dir_all(py_repo.join("tests")).unwrap();
+        fs::write(
+            py_repo.join("pyproject.toml"),
+            "[project]\nname = \"pydemo\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        fs::write(py_repo.join("uv.lock"), "version = 1\n").unwrap();
+        fs::write(
+            py_repo.join("src/calc.py"),
+            "def clamp(x: int) -> int:\n    return max(0, x)\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("src/testimonial.py"),
+            "def quote() -> str:\n    return 'not a test'\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("test.py"),
+            "from src.calc import clamp\ndef test_root():\n    assert clamp(0) == 0\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("testCalculator.py"),
+            "from src.calc import clamp\ndef test_camel():\n    assert clamp(1) == 1\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("tests/test_calc.py"),
+            "from src.calc import clamp\ndef test_clamp():\n    assert clamp(-5) == 0\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("tests/calc_test.py"),
+            "from src.calc import clamp\ndef test_clamp_positive():\n    assert clamp(5) == 5\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("tests/helpers.py"),
+            "def make_sample() -> int:\n    return 5\n",
+        )
+        .unwrap();
+
+        let plan = plan_repository_init(
+            &py_repo.to_string_lossy(),
+            &StaticInitOptions {
+                allow_v4_ecosystems: true,
+                ..StaticInitOptions::default()
+            },
+        )
+        .expect("plan pytest repo");
+        assert_eq!(plan.result["schemaVersion"], "5.0.0", "res={}", plan.result);
+        assert_eq!(plan.result["status"], "WOULD_CREATE");
+        assert_eq!(plan.result["detections"]["packageManager"], "uv");
+        assert_eq!(plan.result["detections"]["framework"], "pytest");
+        assert_eq!(plan.result["detections"]["adapterRecommendation"], "pytest");
+        assert!(
+            assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(
+                &plan.result
+            )
+            .is_ok(),
+            "v5 pytest init result must pass strict contracts schema: {}",
+            plan.result
+        );
+        let pending = plan.pending_writes.expect("pending init writes");
+        let cfg_val: Value = serde_json::from_str(&pending.config_content).unwrap();
+        assert!(
+            assertledger_contracts::parsers::repository::parse_repository_init_config_v5(&cfg_val)
+                .is_ok(),
+            "v5 pytest init config must pass strict contracts schema: {cfg_val}"
+        );
+        let lock_val: Value = serde_json::from_str(&pending.lock_content).unwrap();
+        assert!(
+            assertledger_contracts::parsers::repository::parse_repository_init_lock_v5(&lock_val)
+                .is_ok(),
+            "v5 pytest init lock must pass strict contracts schema: {lock_val}"
+        );
+        assert_eq!(cfg_val["adapter"]["kind"], "pytest");
+        assert_eq!(
+            cfg_val["adapter"]["executable"],
+            if cfg!(windows) { "python" } else { "python3" }
+        );
+        assert_eq!(
+            cfg_val["adapter"]["baseTestFiles"],
+            json!([
+                "test.py",
+                "testCalculator.py",
+                "tests/calc_test.py",
+                "tests/test_calc.py"
+            ])
+        );
+
+        // Mixed-language repo (bun:test + pytest) MUST stay fail-closed CONFLICT.
+        let mixed = temp_repo("mixed-bun-pytest");
+        fs::create_dir_all(mixed.join("tests")).unwrap();
+        fs::write(
+            mixed.join("package.json"),
+            r#"{"name":"mixed","packageManager":"bun@1.4.4","scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
+        fs::write(mixed.join("bun.lock"), "").unwrap();
+        fs::write(
+            mixed.join("tests/app.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+        fs::write(
+            mixed.join("tests/test_py.py"),
+            "import pytest\ndef test_ok():\n    assert True\n",
+        )
+        .unwrap();
+        let mixed_plan = plan_repository_init(
+            &mixed.to_string_lossy(),
+            &StaticInitOptions {
+                allow_v4_ecosystems: true,
+                ..StaticInitOptions::default()
+            },
+        )
+        .expect("plan mixed repo");
+        assert_eq!(mixed_plan.result["status"], "CONFLICT");
+        assert_eq!(
+            mixed_plan.result["reasonCodes"],
+            json!(["FRAMEWORK_AMBIGUOUS"])
+        );
+
+        let _ = fs::remove_dir_all(&py_repo);
+        let _ = fs::remove_dir_all(&mixed);
     }
 }

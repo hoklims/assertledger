@@ -564,6 +564,11 @@ fn build_container_create_args(
     let mut env_pairs: Vec<(String, String)> = env_map.into_iter().collect();
     env_pairs.sort_by(|(a, _), (b, _)| compare_ordinal(a, b));
 
+    let tmpfs_exec = if execution.readonly_workspace {
+        "noexec,"
+    } else {
+        ""
+    };
     let mut create_args = vec![
         "create".to_string(),
         "--pull=never".to_string(),
@@ -573,7 +578,7 @@ fn build_container_create_args(
         "--read-only".to_string(),
         format!("--mount=type=volume,target={CONTAINER_ROOT}"),
         format!(
-            "--tmpfs=/tmp:rw,nosuid,nodev,size={}",
+            "--tmpfs=/tmp:rw,nosuid,nodev,{tmpfs_exec}size={}",
             limits.temporary_directory_bytes
         ),
         format!("--user={SANDBOX_USER}"),

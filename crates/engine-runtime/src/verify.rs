@@ -12,6 +12,9 @@ use crate::container::{
 use crate::docker_stdio::DockerStdioControl;
 use crate::jest_verify::{JestVerifyRequest, execute_jest_observation};
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
+use crate::pytest_verify::{
+    PytestRunContext, PytestVerifyConfig, execute_pytest_observation_with_backend,
+};
 use crate::vitest_verify::execute_vitest_observation_with_backend;
 use assertledger_core::evidence::{decide_evidence, seal_manifest_artifact};
 use assertledger_engine::adapters::bun_test_profile::bun_test_adapter_profile;
@@ -2877,9 +2880,40 @@ async fn execute_single_observation(
                 jest_res.diagnostic,
             ))
         }
-        "pytest" => Err(format!(
-            "ENGINE_ERROR: native '{adapter_kind}' adapter execution is not yet wired into engine-runtime"
-        )),
+        "pytest" => {
+            let cfg = PytestVerifyConfig {
+                executable: adapter_exec,
+                base_test_files,
+                extra_args: cargo_extra_args,
+            };
+            let ctx = PytestRunContext {
+                workspace,
+                repo_root: Some(repo_root),
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            };
+            let pytest_res =
+                execute_pytest_observation_with_backend(&cfg, cand_files, has_candidate, &ctx)
+                    .await?;
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                pytest_res.outcome,
+                pytest_res.tests_discovered,
+                pytest_res.candidate_tests_discovered,
+                pytest_res.attributed,
+                pytest_res.duration_ms,
+                pytest_res.exit_code,
+                pytest_res.stdout_digest,
+                pytest_res.stderr_digest,
+                pytest_res.diagnostic,
+            ))
+        }
         _ => {
             let empty_digest = sha256_bytes(&[]);
             Ok(observation_from_adapter_result(
@@ -2896,7 +2930,7 @@ async fn execute_single_observation(
                 empty_digest.clone(),
                 empty_digest,
                 Some(format!(
-                    "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, jest, testforge-command)"
+                    "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, jest, pytest, testforge-command)"
                 )),
             ))
         }

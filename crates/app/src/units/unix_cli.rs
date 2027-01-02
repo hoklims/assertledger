@@ -789,7 +789,7 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
         .map(ToOwned::to_owned);
     let official_adapter = matches!(
         adapter_name.as_deref(),
-        Some("node-test" | "bun-test" | "cargo-test" | "vitest" | "jest")
+        Some("node-test" | "bun-test" | "cargo-test" | "vitest" | "jest" | "pytest")
     );
     let isolation_kind = extract_isolation_kind_from_manifest(manifest);
     let (freshness, stale, reference_revision, current_git_head) =
