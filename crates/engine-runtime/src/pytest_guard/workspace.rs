@@ -81,6 +81,7 @@ const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
     "functools",
     "operator",
     "posix",
+    "asyncio",
 ];
 
 fn normalize_rel_key(raw: &str) -> String {

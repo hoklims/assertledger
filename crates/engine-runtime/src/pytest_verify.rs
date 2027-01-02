@@ -855,6 +855,7 @@ def _install_recorder_hook(
     trusted_bootstrap_type_ids,
     trusted_bootstrap_code_refs,
     allowed_emit_code_box,
+    settrace_allowed_code_box,
     direct_dispatcher_codes,
     makereport_ancestor_codes,
     sessionfinish_ancestor_codes,
@@ -863,6 +864,7 @@ def _install_recorder_hook(
     import _json as _al_c_json
     import atexit as _al_atexit
     import builtins as _al_builtins
+    import functools as _al_functools
     import gc as _al_gc
     import hashlib as _al_hashlib
     import hmac as _al_hmac
@@ -948,10 +950,17 @@ def _install_recorder_hook(
     )
     _REAL_AUDIT = _al_sys.audit
     _REAL_GETFRAME = _al_sys._getframe
+    _REAL_SETTRACE = _al_sys.settrace
+    _REAL_GETTRACE = _al_sys.gettrace
     _REAL_GET_IDENT = _al_threading.get_ident
     _MAIN_THREAD_IDENT = _REAL_GET_IDENT()
     _RAISE_VARARGS_OP = _al_opcode.opmap["RAISE_VARARGS"]
     _RERAISE_OP = _al_opcode.opmap.get("RERAISE", -1)
+    _WITH_EXCEPT_START_OP = _al_opcode.opmap.get("WITH_EXCEPT_START", -1)
+    _RETURN_VALUE_OP = _al_opcode.opmap.get("RETURN_VALUE", -1)
+    _REAL_METHOD_TYPE = _al_types.MethodType
+    _REAL_PARTIAL_TYPE = getattr(_al_functools, "partial", None)
+    _SIGINT_NUM = getattr(_al_signal, "SIGINT", None)
     _REAL_STR_JOIN = "".join
     _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
         None,
@@ -1622,6 +1631,100 @@ def _install_recorder_hook(
     ) = _setup_and_lock_monitoring()
     del _setup_and_lock_monitoring
 
+    _PRE312_TRACE_ACTIVE = [False]
+    _PRE312_TRACE_ENABLED = [False]
+    _PRE312_UNWIND_BY_FRAME = {}
+
+    def _pre312_trace(frame, event, arg):
+        if _FINISHED[0]:
+            return None
+        if event == "call":
+            try:
+                frame.f_trace_lines = False
+                frame.f_trace_opcodes = False
+            except Exception:
+                pass
+            return _pre312_trace
+        if event == "exception":
+            try:
+                et, ev, tb = arg
+                fid = _REAL_ID(frame)
+                if _is_tracked_exc(ev):
+                    eid = _REAL_ID(ev)
+                    rec = _REAL_DICT_GET(_EXC_TRACK, eid, None)
+                    if rec is None:
+                        prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
+                        if prev is not None and prev[0] != eid:
+                            prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                            if prec is not None and prec[1] == "unwinding":
+                                prec[1] = "tainted"
+                        if _REAL_LEN(_EXC_TRACK) < _EXC_TRACK_LIMIT:
+                            raw_code = _CODE_BYTES_GET(_FRAME_CODE_GET(frame))
+                            is_fresh = (
+                                _REAL_GET_IDENT() == _MAIN_THREAD_IDENT
+                                and tb is not None
+                                and _REAL_TYPE(tb) is _REAL_TRACEBACK_TYPE
+                                and _TB_NEXT_GET(tb) is None
+                                and _TB_FRAME_GET(tb) is frame
+                                and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
+                                and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
+                            )
+                            _EXC_TRACK[eid] = [ev, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], tb]
+                            if is_fresh:
+                                _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                    else:
+                        if rec[0] is not ev or rec[1] == "tainted":
+                            rec[1] = "tainted"
+                        else:
+                            prev_tb = rec[4]
+                            fc = _FRAME_CODE_GET(frame)
+                            if (
+                                _TB_NEXT_GET(tb) is prev_tb
+                                or fc in _TRUSTED_RUNNER_UNWIND_CODES
+                                or fc in _UNITTEST_ASYNC_LOOP_RUNNER_CODES
+                            ):
+                                rec[4] = tb
+                                _PRE312_UNWIND_BY_FRAME[fid] = (eid, tb)
+                            else:
+                                rec[1] = "tainted"
+                else:
+                    prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
+                    if prev is not None:
+                        prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                        if prec is not None and prec[1] == "unwinding":
+                            prec[1] = "tainted"
+            except BaseException:
+                pass
+            return _pre312_trace
+        if event == "return":
+            try:
+                fid = _REAL_ID(frame)
+                prev = _PRE312_UNWIND_BY_FRAME.pop(fid, None)
+                if prev is not None:
+                    fc = _FRAME_CODE_GET(frame)
+                    if fc not in _TRUSTED_RUNNER_UNWIND_CODES and fc not in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
+                        fl = _FRAME_LASTI_GET(frame)
+                        raw_code = _CODE_BYTES_GET(fc)
+                        is_normal_ret = (arg is not None) or (
+                            _RETURN_VALUE_OP >= 0
+                            and 0 <= fl < _REAL_LEN(raw_code)
+                            and raw_code[fl] == _RETURN_VALUE_OP
+                        )
+                        if is_normal_ret:
+                            prec = _REAL_DICT_GET(_EXC_TRACK, prev[0], None)
+                            if prec is not None and prec[1] == "unwinding":
+                                prec[1] = "tainted"
+            except BaseException:
+                pass
+            return None
+        return _pre312_trace
+
+    def _set_pre312_trace(fn):
+        _REAL_SETTRACE(fn)
+
+    if _MON_TOOL_ID[0] is None and settrace_allowed_code_box is not None:
+        settrace_allowed_code_box[0] = _set_pre312_trace.__code__
+
     def _emit_op(op_dict, is_final=False):
         ev_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(op_dict, 0))
         _REAL_AUDIT("_assertledger_pytest_emit", ev_str, _REAL_BOOL(is_final))
@@ -2075,6 +2178,11 @@ def _install_recorder_hook(
         [("IsolatedAsyncioTestCase", ("run", "_callSetUp", "_callTestMethod", "_callMaybeAsync", "_callAsync", "_asyncioLoopRunner", "_callTearDown", "_callCleanup"))],
     )
     _snap_module(
+        "asyncio.runners",
+        ("Runner",),
+        [("Runner", ("run", "_on_sigint"))],
+    )
+    _snap_module(
         "signal",
         ("signal", "getsignal", "raise_signal", "pthread_kill", "pthread_sigmask", "alarm", "setitimer"),
         [],
@@ -2107,6 +2215,7 @@ def _install_recorder_hook(
         "unittest.case",
         "unittest.async_case",
         "unittest._log",
+        "asyncio.runners",
     ):
         _fmod = _REAL_DICT_GET(_al_sys.modules, _fmod_name, None)
         if _fmod is None or _REAL_TYPE(_fmod) is not _REAL_MODULE_TYPE:
@@ -2149,6 +2258,58 @@ def _install_recorder_hook(
                     return False
         return True
 
+    _REAL_ASYNCIO_RUNNER_TYPE = None
+    _REAL_ASYNCIO_ON_SIGINT_FUNC = None
+    _REAL_ASYNCIO_RUNNER_RUN_CODE = None
+    try:
+        import asyncio.runners as _al_ar_sig
+        _REAL_ASYNCIO_RUNNER_TYPE = getattr(_al_ar_sig, "Runner", None)
+        if _REAL_ASYNCIO_RUNNER_TYPE is not None:
+            _REAL_ASYNCIO_ON_SIGINT_FUNC = _raw_cls_attr(_REAL_ASYNCIO_RUNNER_TYPE, "_on_sigint")
+            _rr_fn = _raw_cls_attr(_REAL_ASYNCIO_RUNNER_TYPE, "run")
+            _rr_c = _raw_attr(_rr_fn, "__code__", None)
+            if _REAL_TYPE(_rr_c) is _REAL_CODE_TYPE:
+                _REAL_ASYNCIO_RUNNER_RUN_CODE = _rr_c
+    except Exception:
+        pass
+
+    def _is_active_asyncio_runner_sigint_handler(cur_h):
+        if (
+            _REAL_PARTIAL_TYPE is None
+            or _REAL_ASYNCIO_RUNNER_TYPE is None
+            or _REAL_ASYNCIO_ON_SIGINT_FUNC is None
+            or _REAL_ASYNCIO_RUNNER_RUN_CODE is None
+        ):
+            return False
+        if _REAL_TYPE(cur_h) is not _REAL_PARTIAL_TYPE:
+            return False
+        fn = _raw_attr(cur_h, "func", None)
+        if _REAL_TYPE(fn) is not _REAL_METHOD_TYPE:
+            return False
+        if _raw_attr(fn, "__func__", None) is not _REAL_ASYNCIO_ON_SIGINT_FUNC:
+            return False
+        runner_self = _raw_attr(fn, "__self__", None)
+        if _REAL_TYPE(runner_self) is not _REAL_ASYNCIO_RUNNER_TYPE:
+            return False
+        if _raw_attr(cur_h, "args", None) != ():
+            return False
+        kw = _raw_attr(cur_h, "keywords", None)
+        if _REAL_TYPE(kw) is not _REAL_DICT or _REAL_LEN(kw) != 1 or "main_task" not in kw:
+            return False
+        try:
+            cur_f = _REAL_GETFRAME(2)
+        except Exception:
+            return False
+        hops = 0
+        while cur_f is not None and hops < 256:
+            hops += 1
+            if _FRAME_CODE_GET(cur_f) is _REAL_ASYNCIO_RUNNER_RUN_CODE:
+                fl = _FRAME_LOCALS_GET(cur_f)
+                if _REAL_TYPE(fl) is _FRAME_LOCALS_TYPE and _FRAME_LOCALS_GET_KEY(fl, "self", None) is runner_self:
+                    return True
+            cur_f = _FRAME_BACK_GET(cur_f)
+        return False
+
     def _check_runtime_integrity():
         ok = True
         if not _verify_framework_integrity():
@@ -2178,6 +2339,14 @@ def _install_recorder_hook(
             try:
                 cur_h = _REAL_GETSIGNAL(snum)
                 if cur_h is not orig_h:
+                    if snum == _SIGINT_NUM and _is_active_asyncio_runner_sigint_handler(cur_h):
+                        continue
+                    ok = False
+            except Exception:
+                ok = False
+        if _PRE312_TRACE_ACTIVE[0]:
+            try:
+                if _REAL_GETTRACE() is not _pre312_trace:
                     ok = False
             except Exception:
                 ok = False
@@ -2468,37 +2637,59 @@ def _install_recorder_hook(
             if frames[_fi][3] and frames[_fi][4] not in _TRUSTED_RUNNER_UNWIND_CODES:
                 return (None, "call", False)
         # EVERY non-runner frame in the traceback MUST still be unwinding from its recorded
-        # `tb_lasti` (or compiler-emitted `RERAISE` from a finally/with unwind) — NEVER exited
-        # normally via `RETURN_VALUE` or advanced into an `except` handler (defeats catching a
-        # helper's `try: assert False finally: pass` in an outer frame and rethrowing through
-        # C-backed `asyncio.Future.result()`, independently of PEP 669 `sys.monitoring`).
-        if not subtest_verified:
-            for _fr_entry in frames:
-                _fr_code = _fr_entry[4]
-                if _fr_code in _TRUSTED_RUNNER_UNWIND_CODES:
-                    continue
-                if is_unittest_item and saw_ut_testmethod and _fr_code in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
-                    continue
-                _fr_obj = _fr_entry[5]
-                _fr_tb_lasti = _fr_entry[6]
-                _fr_raw = _fr_entry[7]
-                f_lasti = _FRAME_LASTI_GET(_fr_obj)
-                if _REAL_TYPE(f_lasti) is not _REAL_INT:
-                    return (None, "call", True)
-                if f_lasti != _fr_tb_lasti:
-                    is_reraise_end = (
-                        _RERAISE_OP >= 0
-                        and 0 <= f_lasti < _REAL_LEN(_fr_raw)
-                        and _fr_raw[f_lasti] == _RERAISE_OP
-                    )
-                    if not is_reraise_end:
-                        return (None, "call", False)
-        # On Python 3.12+ (PEP 669 sys.monitoring), cryptographically bind the credited
-        # assertion to an uncaught raise that originated on the main thread during THIS
-        # active test call at the EXACT innermost TracebackType object without ever being
-        # caught/suppressed and re-raised (defeats concurrent.futures.Future, asyncio.Future,
-        # ThreadPoolExecutor, __exit__ suppressors, with_traceback, and gen.throw).
-        if _MON_TOOL_ID[0] is not None:
+        # `tb_lasti` (or compiler-emitted `RERAISE` from a finally/with unwind, OR for an
+        # authenticated subtest, the single live enclosing `with subTest()/subtests.test()`
+        # frame parked at `WITH_EXCEPT_START`) — NEVER exited normally via `RETURN_VALUE` or
+        # advanced into an `except` handler (defeats stale-traceback Future rethrows both
+        # inside and outside subtests across Python 3.10-3.14).
+        _subtest_owner_frame = None
+        if subtest_verified:
+            try:
+                _sf = _REAL_GETFRAME(1)
+            except Exception:
+                _sf = None
+            _shops = 0
+            while _sf is not None and _shops < 256:
+                _shops += 1
+                _sfc = _FRAME_CODE_GET(_sf)
+                if not _is_trusted_bootstrap_code(_sfc):
+                    _subtest_owner_frame = _sf
+                    break
+                _sf = _FRAME_BACK_GET(_sf)
+        for _fr_entry in frames:
+            _fr_code = _fr_entry[4]
+            if _fr_code in _TRUSTED_RUNNER_UNWIND_CODES:
+                continue
+            if is_unittest_item and saw_ut_testmethod and _fr_code in _UNITTEST_ASYNC_LOOP_RUNNER_CODES:
+                continue
+            _fr_obj = _fr_entry[5]
+            _fr_tb_lasti = _fr_entry[6]
+            _fr_raw = _fr_entry[7]
+            f_lasti = _FRAME_LASTI_GET(_fr_obj)
+            if _REAL_TYPE(f_lasti) is not _REAL_INT:
+                return (None, "call", True)
+            if f_lasti != _fr_tb_lasti:
+                is_reraise_end = (
+                    _RERAISE_OP >= 0
+                    and 0 <= f_lasti < _REAL_LEN(_fr_raw)
+                    and _fr_raw[f_lasti] == _RERAISE_OP
+                )
+                is_subtest_with_exit = (
+                    subtest_verified
+                    and _fr_obj is _subtest_owner_frame
+                    and _WITH_EXCEPT_START_OP >= 0
+                    and 0 <= f_lasti < _REAL_LEN(_fr_raw)
+                    and _fr_raw[f_lasti] == _WITH_EXCEPT_START_OP
+                )
+                if not (is_reraise_end or is_subtest_with_exit):
+                    return (None, "call", False)
+        # On Python 3.12+ (PEP 669 sys.monitoring) and Python 3.10-3.11 (call-scoped
+        # `f_trace_lines=False` tracer), cryptographically bind the credited assertion to an
+        # uncaught raise that originated on the main thread during THIS active test call at the
+        # EXACT innermost TracebackType object without ever being caught/suppressed and re-raised
+        # (defeats concurrent.futures.Future, asyncio.Future, ThreadPoolExecutor, __exit__
+        # suppressors, with_traceback, and gen.throw both outside and inside subtests).
+        if _MON_TOOL_ID[0] is not None or _PRE312_TRACE_ENABLED[0]:
             rec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(exc_val), None)
             if rec is None or rec[0] is not exc_val or rec[2] is not innermost_tb:
                 return (None, "call", False)
@@ -2507,7 +2698,7 @@ def _install_recorder_hook(
             allowed_states = ("unwinding", "runner_caught", "handled") if subtest_verified else ("unwinding", "runner_caught")
             if rec[1] not in allowed_states:
                 return (None, "call", False)
-            if not subtest_verified and rec[4]:
+            if _MON_TOOL_ID[0] is not None and not subtest_verified and rec[4]:
                 return (None, "call", False)
 
         def _raises_ctx_was_entered(f_obj):
@@ -2781,7 +2972,15 @@ def _install_recorder_hook(
                 return
             _CUR_CALL_SEQ[0] += 1
             _EXC_TRACK.clear()
+            _PRE312_UNWIND_BY_FRAME.clear()
             _ACTIVE_CALL_ITEMS.add(item_id)
+            if _MON_TOOL_ID[0] is None and _REAL_CALLINFO_TYPE is not None:
+                try:
+                    _set_pre312_trace(_pre312_trace)
+                    _PRE312_TRACE_ACTIVE[0] = True
+                    _PRE312_TRACE_ENABLED[0] = True
+                except Exception:
+                    _mark_tampered()
             return
         if kind == "call_exit":
             _check_runtime_integrity()
@@ -2795,6 +2994,13 @@ def _install_recorder_hook(
                 _mark_tampered()
                 return
             _ACTIVE_CALL_ITEMS.discard(item_id)
+            if _PRE312_TRACE_ACTIVE[0] and not _ACTIVE_CALL_ITEMS:
+                _PRE312_TRACE_ACTIVE[0] = False
+                _PRE312_UNWIND_BY_FRAME.clear()
+                try:
+                    _set_pre312_trace(None)
+                except Exception:
+                    _mark_tampered()
             if _REAL_RESULT_TYPE is not None and _REAL_TYPE(outcome) is not _REAL_RESULT_TYPE:
                 _mark_tampered()
                 return
@@ -3345,7 +3551,15 @@ def _install_recorder_hook(
     _al_sys.addaudithook(_recorder_hook)
 
 
-def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_fd, trusted_framework_dirs):
+def _install_guard_hook(
+    workspace_root,
+    plugin_file,
+    out_dir_raw,
+    parent_pid,
+    direct_fd,
+    trusted_framework_dirs,
+    settrace_allowed_code_box=None,
+):
     import builtins as _al_builtins
     import operator as _al_operator
     import os as _al_os
@@ -3670,7 +3884,6 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         "gc.get_objects",
         "gc.get_referents",
         "gc.get_referrers",
-        "sys.settrace",
         "sys.setprofile",
         "sys.addaudithook",
         "sys._current_frames",
@@ -3758,6 +3971,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             "exec",
             "code.__new__",
             "sys._getframe",
+            "sys.settrace",
             "os.kill",
             "os.killpg",
             "import",
@@ -3791,6 +4005,16 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         try:
             if event in _UNCONDITIONAL_DENY_EVENTS or event.startswith("sys.monitoring."):
                 raise PermissionError(f"assertledger: {event} denied during pytest verification")
+            if event == "sys.settrace":
+                _getframe_tids.add(tid)
+                try:
+                    caller = _REAL_GETFRAME(1)
+                finally:
+                    _getframe_tids.discard(tid)
+                _st_code = settrace_allowed_code_box[0] if settrace_allowed_code_box else None
+                if _st_code is None or caller is None or _FRAME_CODE_GET(caller) is not _st_code:
+                    raise PermissionError("assertledger: sys.settrace denied during pytest verification")
+                return
             if _IS_POSIX and event in _POSIX_CTYPES_EVENTS:
                 raise PermissionError("assertledger: ctypes native memory access denied")
             if event == "open":
@@ -3991,6 +4215,37 @@ def _bootstrap():
     workspace_root = _al_os.path.realpath(_al_os.getcwd())
     plugin_file = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
     _ws_norm = _al_os.path.normcase(workspace_root).rstrip("/\\")
+    def _strip_win_verbatim(p):
+        if p.startswith("\\\\?\\") or p.startswith("//?/"):
+            return p[4:]
+        return p
+
+    _src_repo_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_SOURCE_REPO_ROOT", "")
+    _src_repo_real = ""
+    _src_repo_norm = ""
+    if isinstance(_src_repo_raw, str) and _src_repo_raw:
+        try:
+            _sr_r = _strip_win_verbatim(_al_os.path.realpath(_strip_win_verbatim(_src_repo_raw))).rstrip("/\\")
+            _sr_n = _al_os.path.normcase(_sr_r).rstrip("/\\")
+            if _sr_n and _sr_n != _ws_norm:
+                _src_repo_real = _sr_r
+                _src_repo_norm = _sr_n
+        except Exception:
+            _src_repo_real = ""
+            _src_repo_norm = ""
+
+    def _is_env_or_site_pkg(norm_path):
+        low = norm_path.replace("\\", "/")
+        return (
+            "/site-packages/" in low
+            or "/dist-packages/" in low
+            or "/.venv/" in low
+            or "/venv/" in low
+            or low.endswith("/site-packages")
+            or low.endswith("/dist-packages")
+            or low.endswith("/.venv")
+            or low.endswith("/venv")
+        )
 
     def _is_ws_path_entry(p):
         if not isinstance(p, str) or not p:
@@ -4000,10 +4255,26 @@ def _bootstrap():
         except Exception:
             return True
         if _ws_norm and (rp == _ws_norm or rp.startswith(_ws_norm + _al_os.sep) or rp.startswith(_ws_norm + "/")):
-            low = rp.replace("\\", "/")
-            if "/site-packages/" not in low and "/dist-packages/" not in low and "/.venv/" not in low and "/venv/" not in low:
+            if not _is_env_or_site_pkg(rp):
                 return True
         return False
+
+    def _rebase_src_repo_path(p):
+        if not _src_repo_norm or not isinstance(p, str) or not p:
+            return None
+        try:
+            rp_real = _strip_win_verbatim(_al_os.path.realpath(_strip_win_verbatim(p))).rstrip("/\\")
+            rp_norm = _al_os.path.normcase(rp_real).rstrip("/\\")
+        except Exception:
+            return None
+        if _is_env_or_site_pkg(rp_norm):
+            return None
+        if rp_norm == _src_repo_norm:
+            return workspace_root
+        if rp_norm.startswith(_src_repo_norm + _al_os.sep) or rp_norm.startswith(_src_repo_norm + "/"):
+            rel = rp_real[len(_src_repo_real):].lstrip("/\\")
+            return _al_os.path.join(workspace_root, rel) if rel else workspace_root
+        return None
 
     _orig_ws_entries = []
     _kept_sys_path = []
@@ -4012,8 +4283,50 @@ def _bootstrap():
             if isinstance(_sp, str) and _sp:
                 _orig_ws_entries.append(_sp)
         else:
-            _kept_sys_path.append(_sp)
+            _rb_sp = _rebase_src_repo_path(_sp)
+            if _rb_sp is not None:
+                if _rb_sp not in _orig_ws_entries:
+                    _orig_ws_entries.append(_rb_sp)
+            else:
+                _kept_sys_path.append(_sp)
     _al_sys.path[:] = _kept_sys_path
+
+    # Rebase PEP 660 editable-install `sys.meta_path` finders (e.g. setuptools/editables
+    # `MAPPING`/`_mapping`/`_redirections`) pointing into the live input checkout so tests
+    # always load the revision-specific staged workspace instead of the live checkout.
+    if _src_repo_norm:
+        for _finder in list(_al_sys.meta_path):
+            _fmod_name = getattr(_finder, "__module__", "") or ""
+            _fmod = _al_sys.modules.get(_fmod_name) if isinstance(_fmod_name, str) else None
+            for _owner in (_finder, _fmod):
+                if _owner is None:
+                    continue
+                for _map_attr in ("MAPPING", "_mapping", "_redirections"):
+                    _mp = getattr(_owner, _map_attr, None)
+                    if isinstance(_mp, dict):
+                        for _mk, _mv in list(_mp.items()):
+                            if isinstance(_mv, str):
+                                _rb = _rebase_src_repo_path(_mv)
+                                if _rb is not None:
+                                    _mp[_mk] = _rb
+                            elif isinstance(_mv, (tuple, list)):
+                                _new_seq = []
+                                _changed = False
+                                for _it in _mv:
+                                    _rb = _rebase_src_repo_path(_it) if isinstance(_it, str) else None
+                                    if _rb is not None:
+                                        _new_seq.append(_rb)
+                                        _changed = True
+                                    else:
+                                        _new_seq.append(_it)
+                                if _changed:
+                                    _mp[_mk] = type(_mv)(_new_seq)
+        for _mname_ev, _mobj_ev in list(_al_sys.modules.items()):
+            if _mobj_ev is None or not isinstance(_mname_ev, str):
+                continue
+            _mf_ev = getattr(_mobj_ev, "__file__", None)
+            if isinstance(_mf_ev, str) and _mf_ev and _rebase_src_repo_path(_mf_ev) is not None:
+                _al_sys.modules.pop(_mname_ev, None)
 
     def _assert_not_ws_mod(mod_obj, mod_name):
         mf = getattr(mod_obj, "__file__", None)
@@ -4303,6 +4616,7 @@ def _bootstrap():
         pytest_plugin_registered.__code__,
     }
     for _boot_mod in (
+        "asyncio.runners",
         "_pytest.runner",
         "_pytest.main",
         "_pytest.python",
@@ -4627,6 +4941,7 @@ def _bootstrap():
         _pin_code_tree(_cc)
 
     allowed_emit_code_box = [None]
+    settrace_allowed_code_box = [None]
     _install_flusher_hook(
         ipc_key,
         res_fd,
@@ -4646,13 +4961,22 @@ def _bootstrap():
         frozenset(_boot_type_ids),
         tuple(_boot_code_refs),
         allowed_emit_code_box,
+        settrace_allowed_code_box,
         frozenset(direct_dispatcher_codes),
         frozenset(makereport_ancestor_codes),
         frozenset(sessionfinish_ancestor_codes),
         frozenset(collect_ancestor_codes),
     )
     _install_sigunshield()
-    _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd, tuple(trusted_framework_dirs))
+    _install_guard_hook(
+        workspace_root,
+        plugin_file,
+        out_dir_raw,
+        parent_pid,
+        direct_out_fd,
+        tuple(trusted_framework_dirs),
+        settrace_allowed_code_box,
+    )
     ipc_key = None
     res_fd = None
     ipc_sock = None
@@ -5568,6 +5892,24 @@ async fn run_pytest_locally(
         "ASSERTLEDGER_PYTEST_KEY_FILE".to_string(),
         key_path.to_string_lossy().into_owned(),
     );
+    if let Some(rr) = ctx.repo_root {
+        let canon_repo = canonicalize_best_effort(rr);
+        let repo_clean = clean_abs_path_string(&canon_repo);
+        let ws_clean = clean_abs_path_string(canonical_workspace);
+        let same_dir = if cfg!(windows) {
+            repo_clean.eq_ignore_ascii_case(&ws_clean)
+        } else {
+            repo_clean == ws_clean
+        };
+        if !same_dir {
+            let clean_repo_root =
+                strip_windows_verbatim_prefix(&canon_repo.to_string_lossy()).to_string();
+            env.insert(
+                "ASSERTLEDGER_PYTEST_SOURCE_REPO_ROOT".to_string(),
+                clean_repo_root,
+            );
+        }
+    }
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     env.insert("PYTHONSAFEPATH".to_string(), "1".to_string());
     env.insert(
@@ -8394,6 +8736,86 @@ if __name__ == "__main__":
             assert_eq!(
                 res.outcome, "ASSERTION_FAILURE",
                 "root-level {root_test_name} genuine assertion must attribute: diag={:?}",
+                res.diagnostic
+            );
+            assert!(res.attributed);
+        }
+
+        // 55. Editable-install `.pth` / `sys.path` AND PEP 660 `sys.meta_path` `MAPPING` pointing
+        //     into the live input repository checkout (`/checkout/src`) WITHOUT `PYTHONPATH` MUST
+        //     be rebased by `_bootstrap()` via `ASSERTLEDGER_PYTEST_SOURCE_REPO_ROOT` into the
+        //     staged disposable workspace so the revision-specific buggy overlay is exercised!
+        {
+            let case_dir = root.join("editable-install-pth-rebase");
+            let orig_repo = case_dir.join("checkout");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            let fake_site = case_dir.join("editable_site");
+            std::fs::create_dir_all(orig_repo.join("src/al_calc")).unwrap();
+            std::fs::create_dir_all(ws.join("src/al_calc")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::create_dir_all(&fake_site).unwrap();
+            // Live checkout has FIXED clamp (`max(0, x)`), staged workspace has BUGGY clamp (`x`).
+            std::fs::write(
+                orig_repo.join("src/al_calc/__init__.py"),
+                "def clamp(x):\n    return max(0, x)\n",
+            )
+            .unwrap();
+            std::fs::write(
+                ws.join("src/al_calc/__init__.py"),
+                "def clamp(x):\n    return x\n",
+            )
+            .unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            // Simulate a site-packages editable install injecting `/checkout/src` into `sys.path`
+            // via `sitecustomize.py` (like a `.pth` file at interpreter startup, with NO
+            // `PYTHONPATH` pointing to `/checkout/src`).
+            let orig_src_str = orig_repo.join("src").to_string_lossy().into_owned();
+            std::fs::write(
+                fake_site.join("sitecustomize.py"),
+                format!("import sys\nsys.path.append({orig_src_str:?})\n"),
+            )
+            .unwrap();
+            let cand_src = concat!(
+                "import os\n",
+                "from al_calc import clamp\n",
+                "def test_editable_rebased():\n",
+                "    assert not any(k.startswith('ASSERTLEDGER_PYTEST_') for k in os.environ)\n",
+                "    assert clamp(-5) == 0\n",
+            );
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let mut ed_env = env.clone();
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            let existing = ed_env.get("PYTHONPATH").cloned().unwrap_or_default();
+            ed_env.insert(
+                "PYTHONPATH".to_string(),
+                format!("{}{sep}{existing}", fake_site.to_string_lossy()),
+            );
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                repo_root: Some(&orig_repo),
+                run_dir: &run_dir,
+                env_map: &ed_env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "ASSERTION_FAILURE",
+                "editable-install sys.path entry must rebase to staged workspace/src: diag={:?}",
                 res.diagnostic
             );
             assert!(res.attributed);

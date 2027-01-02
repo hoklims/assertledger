@@ -202,6 +202,42 @@ fn python_3_14_unittest_assertions_accepted_in_callsite_and_protected_from_shado
 }
 
 #[test]
+fn callsite_accepts_pytest_raises_group_and_unittest_self_fail() {
+    let test_path = Path::new("tests/test_raises_group_and_fail.py");
+    let src = concat!(
+        "import pytest\n",
+        "import unittest\n",
+        "from pytest import RaisesGroup\n",
+        "def test_rg():\n",
+        "    with pytest.RaisesGroup(ValueError):\n",
+        "        pass\n",
+        "    with RaisesGroup(TypeError):\n",
+        "        pass\n",
+        "class T(unittest.TestCase):\n",
+        "    def test_f(self):\n",
+        "        self.fail('expected')\n",
+    );
+    assert!(source_site_is_python_assertion_for_path(
+        src,
+        Some(test_path),
+        5
+    ));
+    assert!(source_site_is_python_assertion_for_path(
+        src,
+        Some(test_path),
+        7
+    ));
+    assert!(source_site_is_python_assertion_for_path(
+        src,
+        Some(test_path),
+        11
+    ));
+    // Production classes defining `def fail(self):` must NOT be falsely rejected by policy.
+    let prod_src = "class Job:\n    def fail(self, msg: str) -> None:\n        self.err = msg\n";
+    assert!(!source_shadows_python_assertion_api(prod_src, false, false));
+}
+
+#[test]
 fn callsite_allows_attribute_methods_named_compile_eval_or_exec() {
     let test_path = Path::new("tests/test_regex.py");
     let cases = [

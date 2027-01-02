@@ -17,6 +17,7 @@ use std::path::Path;
 struct PytestImports {
     pytest_aliases: HashSet<String>,
     raises_aliases: HashSet<String>,
+    raises_group_aliases: HashSet<String>,
     fail_aliases: HashSet<String>,
     approx_aliases: HashSet<String>,
     builtins_aliases: HashSet<String>,
@@ -118,6 +119,9 @@ fn parse_from_import_stmt(toks: &[PyToken], info: &mut PytestImports) {
             match orig {
                 "raises" => {
                     info.raises_aliases.insert(bound.to_string());
+                }
+                "RaisesGroup" => {
+                    info.raises_group_aliases.insert(bound.to_string());
                 }
                 "fail" => {
                     info.fail_aliases.insert(bound.to_string());
@@ -307,7 +311,7 @@ fn is_unittest_self_assert_call_at(tokens: &[PyToken], idx: usize) -> bool {
     };
     dot.text == "."
         && method.kind == PyTokenKind::Ident
-        && UNITTEST_ASSERT_METHODS.contains(&method.text.as_str())
+        && (UNITTEST_ASSERT_METHODS.contains(&method.text.as_str()) || method.text == "fail")
         && lparen.text == "("
 }
 
@@ -337,6 +341,8 @@ fn is_with_assertion_header(tokens: &[PyToken], imports: &PytestImports) -> bool
     for i in 0..rest.len() {
         if is_pytest_attr_call_at(rest, i, "raises", imports)
             || is_imported_pytest_call_at(rest, i, &imports.raises_aliases, imports)
+            || is_pytest_attr_call_at(rest, i, "RaisesGroup", imports)
+            || is_imported_pytest_call_at(rest, i, &imports.raises_group_aliases, imports)
             || is_unittest_self_assert_call_at(rest, i)
         {
             return true;
@@ -372,6 +378,8 @@ fn is_direct_assertion_statement(tokens: &[PyToken], imports: &PytestImports) ->
     }
     if is_pytest_attr_call_at(tokens, 0, "raises", imports)
         || is_imported_pytest_call_at(tokens, 0, &imports.raises_aliases, imports)
+        || is_pytest_attr_call_at(tokens, 0, "RaisesGroup", imports)
+        || is_imported_pytest_call_at(tokens, 0, &imports.raises_group_aliases, imports)
         || is_pytest_attr_call_at(tokens, 0, "fail", imports)
         || is_imported_pytest_call_at(tokens, 0, &imports.fail_aliases, imports)
         || is_unittest_self_assert_call_at(tokens, 0)
