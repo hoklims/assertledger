@@ -317,9 +317,10 @@ AssertLedger v3.20.0 porte la vérification native fail-closed à **6 adaptateur
 le schéma additif `7.0.0` (`assertledger schema verification-request-v7` / `evidence-manifest-v7`,
 les 62 schémas v1–v6 restant identiques à l’octet près) :
 
-- **`jest`** (JavaScript/TypeScript) : exécute `jest --runInBand --no-cache --watchAll=false`
-  directement via `node` (sans shell ni wrapper `.cmd`) avec un garde Oxc `@jest/globals`,
-  préchargement `node:assert` gelé, reporter CommonJS résistant aux proxys et isolation Docker.
+- **`jest`** (JavaScript/TypeScript) : exécute `jest --maxWorkers=1 --workerThreads=false --no-cache --watchAll=false`
+  directement via `node` (sans shell ni wrapper `.cmd`) dans un worker isolé à deux processus
+  `--permission` avec un garde Oxc `@jest/globals`, préchargement `node:assert` gelé, reporter
+  CommonJS résistant aux proxys et isolation Docker.
 - **`pytest`** (Python) : exécute `pytest` avec un garde d’intégrité Python 3 en Rust pur,
   isolation HMAC durcie à deux processus coordinateur/plugin, révocation des capacités
   audit/monitoring et isolation Docker.

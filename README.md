@@ -300,9 +300,10 @@ AssertLedger v3.20.0 expands native fail-closed verification to **6 official ada
 additive schema `7.0.0` (`assertledger schema verification-request-v7` / `evidence-manifest-v7`,
 while keeping all 62 v1–v6 schemas byte-identical):
 
-- **`jest`** (JavaScript/TypeScript): runs `jest --runInBand --no-cache --watchAll=false` directly
-  via `node` (zero shells or `.cmd` shims) with an Oxc `@jest/globals` integrity guard, frozen
-  `node:assert` preload, proxy-safe CommonJS reporter, and Docker container isolation.
+- **`jest`** (JavaScript/TypeScript): runs `jest --maxWorkers=1 --workerThreads=false --no-cache --watchAll=false`
+  directly via `node` (zero shells or `.cmd` shims) in a two-process `--permission`-sandboxed
+  worker with an Oxc `@jest/globals` integrity guard, frozen `node:assert` preload, proxy-safe
+  CommonJS reporter, and Docker container isolation.
 - **`pytest`** (Python): runs `pytest` with a pure-Rust Python 3 integrity guard, hardened
   2-process coordinator/plugin HMAC isolation, audit/monitoring capability revocation, and Docker
   container isolation.
