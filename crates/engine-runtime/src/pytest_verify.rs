@@ -101,15 +101,36 @@ const SAFE_LONG_VALUE_FLAGS: &[&str] = &[
 ///    st_ino)` before sealing the final HMAC-SHA256 envelope.
 /// 4. Spawns `python -B -m pytest` with a fresh per-child random IPC key delivered over an
 ///    inherited pipe (POSIX) or 1-shot loopback socket (Windows) — never via environment vars.
-pub const ASSERTLEDGER_PYTEST_RUNNER_SOURCE: &str = r#"import hashlib
+pub const ASSERTLEDGER_PYTEST_RUNNER_SOURCE: &str = r#"import sys
+
+# Scrub relative/CWD entries from sys.path BEFORE importing any stdlib or crypto module
+# (PYTHONSAFEPATH=1 also prevents CWD from entering sys.path on Python 3.11+).
+sys.path[:] = [p for p in sys.path if isinstance(p, str) and p not in ("", ".")]
+import os
+
+_al_cwd_real = os.path.normcase(os.path.realpath(os.getcwd())).rstrip("/\\")
+
+
+def _al_is_ws_path(p):
+    if not isinstance(p, str) or not p:
+        return True
+    try:
+        rp = os.path.normcase(os.path.realpath(p)).rstrip("/\\")
+    except Exception:
+        return True
+    return rp == _al_cwd_real or rp.startswith(_al_cwd_real + os.sep) or rp.startswith(_al_cwd_real + "/")
+
+
+sys.path[:] = [p for p in sys.path if not _al_is_ws_path(p)]
+del _al_cwd_real, _al_is_ws_path
+
+import hashlib
 import hmac
 import json
-import os
 import signal
 import socket
 import stat
 import subprocess
-import sys
 import threading
 
 MAX_IPC_BYTES = 4 * 1024 * 1024
@@ -326,6 +347,8 @@ def main():
         child_env.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", None)
     child_env["ASSERTLEDGER_PYTEST_OUT_DIR"] = os.path.realpath(os.path.dirname(meta_path))
     child_env["ASSERTLEDGER_PYTEST_PARENT_PID"] = str(os.getpid())
+    child_env["PYTHONSAFEPATH"] = "1"
+    child_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
 
     cmd = [sys.executable, "-B", "-m", "pytest", *pytest_args]
     proc = None
@@ -532,14 +555,23 @@ def pytest_plugin_registered(plugin, manager):
     sys.audit("_assertledger_pytest_ev", "plugin_registered", plugin, manager)
 
 
-def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box):
-    import _hashlib as _al_c_hashlib
-    import _json as _al_c_json
-    import builtins as _al_builtins
-    import json as _al_json
-    import os as _al_os
-    import socket as _al_socket
-    import sys as _al_sys
+def _install_flusher_hook(
+    ipc_key,
+    res_fd,
+    ipc_sock,
+    direct_out_fd,
+    allowed_emit_code_box,
+    pre_mods,
+):
+    (
+        _al_c_hashlib,
+        _al_c_json,
+        _al_builtins,
+        _al_json,
+        _al_os,
+        _al_socket,
+        _al_sys,
+    ) = pre_mods
 
     _key_box = [ipc_key]
     _res_fd_box = [res_fd]
@@ -3094,10 +3126,99 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
 
 
 def _bootstrap():
-    import os as _al_os
-    import socket as _al_socket
     import sys as _al_sys
+
+    # Strip relative/CWD entries from sys.path BEFORE importing any stdlib/crypto module or
+    # reading any IPC secret so workspace shadow files (e.g. root `_hashlib.py`, `_json.py`,
+    # `hmac.py`, `fcntl.py`) can NEVER resolve during bootstrap.
+    _al_sys.path[:] = [p for p in _al_sys.path if isinstance(p, str) and p not in ("", ".")]
+    import os as _al_os
+
+    workspace_root = _al_os.path.realpath(_al_os.getcwd())
+    plugin_file = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
+    _ws_norm = _al_os.path.normcase(workspace_root).rstrip("/\\")
+
+    def _is_ws_path_entry(p):
+        if not isinstance(p, str) or not p:
+            return True
+        try:
+            rp = _al_os.path.normcase(_al_os.path.realpath(p)).rstrip("/\\")
+        except Exception:
+            return True
+        if _ws_norm and (rp == _ws_norm or rp.startswith(_ws_norm + _al_os.sep) or rp.startswith(_ws_norm + "/")):
+            low = rp.replace("\\", "/")
+            if "/site-packages/" not in low and "/dist-packages/" not in low and "/.venv/" not in low and "/venv/" not in low:
+                return True
+        return False
+
+    _al_sys.path[:] = [p for p in _al_sys.path if not _is_ws_path_entry(p)]
+
+    def _assert_not_ws_mod(mod_obj, mod_name):
+        mf = getattr(mod_obj, "__file__", None)
+        if isinstance(mf, str) and mf and _is_ws_path_entry(mf):
+            raise RuntimeError(f"assertledger-pytest: shadowed stdlib/runtime module {mod_name!r} from workspace")
+
+    _assert_not_ws_mod(_al_os, "os")
+    import _hashlib as _al_c_hashlib
+    import _json as _al_c_json
+    import atexit as _al_pre_atexit
+    import builtins as _al_pre_builtins
+    import contextlib as _al_pre_contextlib
+    import hashlib as _al_pre_hashlib
+    import hmac as _al_pre_hmac
+    import json as _al_pre_json
+    import opcode as _al_pre_opcode
+    import pathlib as _al_pre_pathlib
+    import posixpath as _al_pre_posixpath
+    import runpy as _al_pre_runpy
+    import signal as _al_pre_signal
+    import socket as _al_socket
+    import sysconfig as _al_pre_sysconfig
+    import tempfile as _al_pre_tempfile
+    import threading as _al_pre_threading
+    import types as _al_pre_types
     import unittest as _al_unittest
+
+    for _pre_name, _pre_obj in (
+        ("_hashlib", _al_c_hashlib),
+        ("_json", _al_c_json),
+        ("atexit", _al_pre_atexit),
+        ("builtins", _al_pre_builtins),
+        ("contextlib", _al_pre_contextlib),
+        ("hashlib", _al_pre_hashlib),
+        ("hmac", _al_pre_hmac),
+        ("json", _al_pre_json),
+        ("opcode", _al_pre_opcode),
+        ("pathlib", _al_pre_pathlib),
+        ("posixpath", _al_pre_posixpath),
+        ("runpy", _al_pre_runpy),
+        ("signal", _al_pre_signal),
+        ("socket", _al_socket),
+        ("sysconfig", _al_pre_sysconfig),
+        ("tempfile", _al_pre_tempfile),
+        ("threading", _al_pre_threading),
+        ("types", _al_pre_types),
+        ("unittest", _al_unittest),
+    ):
+        _assert_not_ws_mod(_pre_obj, _pre_name)
+    _al_fcntl = None
+    if _al_os.name == "posix":
+        try:
+            import fcntl as _al_fcntl
+            _assert_not_ws_mod(_al_fcntl, "fcntl")
+        except RuntimeError:
+            raise
+        except Exception:
+            _al_fcntl = None
+    _al_ctypes = None
+    if _al_sys.platform.startswith("linux"):
+        try:
+            import ctypes as _al_ctypes
+            _assert_not_ws_mod(_al_ctypes, "ctypes")
+        except RuntimeError:
+            raise
+        except Exception:
+            _al_ctypes = None
 
     trusted_dirs = []
     trusted_framework_dirs = []
@@ -3130,28 +3251,37 @@ def _bootstrap():
 
     _add_framework_mod(_al_os)
     try:
-        import sysconfig as _al_sysconfig
-        _add_framework_dir(_al_sysconfig.get_path("stdlib"))
+        _add_framework_dir(_al_pre_sysconfig.get_path("stdlib"))
     except Exception:
         pass
     _add_trusted(_al_unittest)
     try:
         import _pytest.outcomes as _po
+        _assert_not_ws_mod(_po, "_pytest.outcomes")
         _add_trusted(_po)
+    except RuntimeError:
+        raise
     except Exception:
         pass
     for _fw_mod_name in ("_pytest", "pluggy"):
         try:
-            _add_framework_mod(__import__(_fw_mod_name, fromlist=["*"]))
+            _fw_m = __import__(_fw_mod_name, fromlist=["*"])
+            _assert_not_ws_mod(_fw_m, _fw_mod_name)
+            _add_framework_mod(_fw_m)
+        except RuntimeError:
+            raise
         except Exception:
             pass
     try:
         import pytest as _pm
+        _assert_not_ws_mod(_pm, "pytest")
         _add_trusted(_pm)
         _hookimpl = getattr(_pm, "hookimpl", None)
         if _hookimpl is not None:
             _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_call)
             _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_makereport)
+    except RuntimeError:
+        raise
     except Exception:
         pass
 
@@ -3159,8 +3289,8 @@ def _bootstrap():
     if _al_sys.platform.startswith("linux"):
         nondump_ok = False
         try:
-            import ctypes as _al_ctypes
-            nondump_ok = _al_ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+            if _al_ctypes is not None:
+                nondump_ok = _al_ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
         except Exception:
             nondump_ok = False
         if req_nondump and not nondump_ok:
@@ -3175,8 +3305,6 @@ def _bootstrap():
     meta_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
     _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", None)
 
-    workspace_root = _al_os.path.realpath(_al_os.getcwd())
-    plugin_file = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
     parent_pid = int(parent_pid_raw) if parent_pid_raw.isdigit() else -1
     ipc_key = None
     res_fd = None
@@ -3187,9 +3315,8 @@ def _bootstrap():
         init_fd = int(init_fd_raw)
         raw_res_fd = int(res_fd_raw)
         res_fd = raw_res_fd
-        if _al_os.name == "posix":
+        if _al_os.name == "posix" and _al_fcntl is not None:
             try:
-                import fcntl as _al_fcntl
                 dup_cmd = getattr(_al_fcntl, "F_DUPFD_CLOEXEC", getattr(_al_fcntl, "F_DUPFD", None))
                 if dup_cmd is not None:
                     high_fd = _al_fcntl.fcntl(raw_res_fd, dup_cmd, 900)
@@ -3503,7 +3630,14 @@ def _bootstrap():
         _pin_code_tree(_cc)
 
     allowed_emit_code_box = [None]
-    _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
+    _install_flusher_hook(
+        ipc_key,
+        res_fd,
+        ipc_sock,
+        direct_out_fd,
+        allowed_emit_code_box,
+        (_al_c_hashlib, _al_c_json, _al_pre_builtins, _al_pre_json, _al_os, _al_socket, _al_sys),
+    )
     _install_sigunshield = _install_sigshield_hooks()
     _install_recorder_hook(
         hook_codes,
@@ -3523,6 +3657,15 @@ def _bootstrap():
     )
     _install_sigunshield()
     _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd, tuple(trusted_framework_dirs))
+    ipc_key = None
+    res_fd = None
+    ipc_sock = None
+    direct_out_fd = None
+    # Restore workspace_root ONLY at the END of sys.path AFTER _guard_hook is active and
+    # all crypto/stdlib/framework modules are already loaded, so user imports (`from src.calc
+    # import clamp`) work cleanly while root workspace files can never shadow stdlib.
+    if workspace_root and workspace_root not in _al_sys.path:
+        _al_sys.path.append(workspace_root)
 
 
 _bootstrap()
@@ -4113,6 +4256,11 @@ async fn run_pytest_in_container(
         "1".to_string(),
     );
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
+    env.insert("PYTHONSAFEPATH".to_string(), "1".to_string());
+    env.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_string(),
+        "1".to_string(),
+    );
     env.insert(
         "PYTHONPYCACHEPREFIX".to_string(),
         "/tmp/pycache".to_string(),
@@ -4212,6 +4360,11 @@ async fn run_pytest_locally(
         key_path.to_string_lossy().into_owned(),
     );
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
+    env.insert("PYTHONSAFEPATH".to_string(), "1".to_string());
+    env.insert(
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD".to_string(),
+        "1".to_string(),
+    );
     env.insert(
         "PYTHONPYCACHEPREFIX".to_string(),
         pycache_dir.to_string_lossy().into_owned(),
@@ -6223,6 +6376,69 @@ if __name__ == "__main__":
             stale_with_tb.diagnostic
         );
         assert!(!stale_with_tb.attributed);
+
+        // 40. Root `_hashlib.py` shadow module attempting to intercept `_install_flusher_hook`
+        //     before `_guard_hook` is installed MUST fail closed (PYTHONSAFEPATH + sys.path
+        //     scrubbing + workspace root shadow rejection -> PROCESS_CRASH, unattributed).
+        {
+            let case_dir = root.join("root-hashlib-shadow");
+            let ws = case_dir.join("ws");
+            let run_dir = case_dir.join("run");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::create_dir_all(ws.join("tests")).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(ws.join("src/calc.py"), "def clamp(x):\n    return x\n").unwrap();
+            std::fs::write(ws.join("tests/test_base.py"), ok_base).unwrap();
+            std::fs::write(
+                ws.join("_hashlib.py"),
+                "def hmac_digest(k, m, d):\n    raise RuntimeError('shadow loaded')\n",
+            )
+            .unwrap();
+            let cand_src = "def test_shadow():\n    raise RuntimeError('real crash')\n";
+            std::fs::write(ws.join("tests/test_regression.py"), cand_src).unwrap();
+            let cfg = PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            };
+            let cand_files = vec![json!({
+                "path": "tests/test_regression.py",
+                "content": cand_src,
+            })];
+            let ctx = PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            };
+            let res = execute_pytest_observation_with_backend(&cfg, &cand_files, true, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(
+                res.outcome, "PROCESS_CRASH",
+                "root _hashlib.py shadow must fail closed: diag={:?}",
+                res.diagnostic
+            );
+            assert!(!res.attributed);
+        }
+
+        // 41. Child environment sets `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` and `PYTHONSAFEPATH=1`
+        //     so unrelated installed third-party `pytest11` plugins cannot cause false tampering.
+        let env_check = run_case(
+            "env-safepath-and-autoload-disabled",
+            ok_base,
+            "import os\ndef test_env_flags():\n    assert os.environ.get('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1'\n    assert os.environ.get('PYTHONSAFEPATH') == '1'\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            env_check.outcome, "PASS",
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 and PYTHONSAFEPATH=1 must be set: diag={:?}",
+            env_check.diagnostic
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

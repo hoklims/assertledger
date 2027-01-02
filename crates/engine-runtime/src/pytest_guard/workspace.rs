@@ -47,6 +47,38 @@ const FORBIDDEN_SHADOW_PACKAGES: &[&str] = &[
     "_assertledger_pytest_runner",
 ];
 
+const FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES: &[&str] = &[
+    "_hashlib",
+    "hashlib",
+    "hmac",
+    "_hmac",
+    "_json",
+    "json",
+    "_signal",
+    "signal",
+    "_socket",
+    "socket",
+    "ctypes",
+    "_ctypes",
+    "fcntl",
+    "opcode",
+    "posixpath",
+    "ntpath",
+    "tempfile",
+    "atexit",
+    "pluggy",
+    "unittest",
+    "runpy",
+    "os",
+    "sys",
+    "pathlib",
+    "threading",
+    "subprocess",
+    "contextlib",
+    "sysconfig",
+    "types",
+];
+
 fn normalize_rel_key(raw: &str) -> String {
     let cleaned = raw.replace('\\', "/");
     let trimmed = cleaned.trim_start_matches("./");
@@ -63,7 +95,21 @@ fn is_forbidden_uninspectable_file(name_lower: &str) -> bool {
         .any(|ext| name_lower.ends_with(ext))
 }
 
-fn is_forbidden_shadow_entry(name_lower: &str, _path: &Path, is_dir: bool) -> bool {
+fn is_forbidden_root_stdlib_shadow(name_lower: &str, is_dir: bool) -> bool {
+    let stem = if is_dir {
+        name_lower
+    } else if let Some(stripped) = name_lower.strip_suffix(".py") {
+        stripped
+    } else {
+        return false;
+    };
+    FORBIDDEN_ROOT_STDLIB_SHADOW_MODULES.contains(&stem)
+}
+
+fn is_forbidden_shadow_entry(name_lower: &str, is_root: bool, is_dir: bool) -> bool {
+    if is_root && is_forbidden_root_stdlib_shadow(name_lower, is_dir) {
+        return true;
+    }
     if is_dir {
         return FORBIDDEN_SHADOW_PACKAGES.contains(&name_lower);
     }
@@ -98,15 +144,15 @@ pub(crate) fn workspace_shadows_python_assertion_api(
     let cand_keys = normalize_candidate_set(candidate_paths, candidate_sources);
 
     for (rel, content) in candidate_sources {
-        let lower_name = rel
-            .replace('\\', "/")
+        let norm_rel = rel.replace('\\', "/");
+        let trimmed_rel = norm_rel.trim_start_matches("./");
+        let is_root = !trimmed_rel.contains('/');
+        let lower_name = trimmed_rel
             .rsplit('/')
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if FORBIDDEN_SHADOW_FILES.contains(&lower_name.as_str())
-            || is_forbidden_uninspectable_file(&lower_name)
-        {
+        if is_forbidden_shadow_entry(&lower_name, is_root, false) {
             return true;
         }
         if source_shadows_python_assertion_api(content, is_conftest_name(&lower_name), true) {
@@ -126,6 +172,7 @@ pub(crate) fn workspace_shadows_python_assertion_api(
     let mut inspected = 0usize;
 
     while let Some(dir) = stack.pop() {
+        let is_root = dir == workspace;
         let Ok(entries) = std::fs::read_dir(&dir) else {
             return true;
         };
@@ -145,7 +192,7 @@ pub(crate) fn workspace_shadows_python_assertion_api(
             }
             let ft = meta.file_type();
             if ft.is_dir() {
-                if is_forbidden_shadow_entry(&name_lower, &path, true) {
+                if is_forbidden_shadow_entry(&name_lower, is_root, true) {
                     return true;
                 }
                 stack.push(path);
@@ -154,7 +201,7 @@ pub(crate) fn workspace_shadows_python_assertion_api(
             if !ft.is_file() {
                 continue;
             }
-            if is_forbidden_shadow_entry(&name_lower, &path, false) {
+            if is_forbidden_shadow_entry(&name_lower, is_root, false) {
                 return true;
             }
             if !name_lower.ends_with(".py") {

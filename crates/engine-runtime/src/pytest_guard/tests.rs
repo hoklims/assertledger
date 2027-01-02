@@ -572,6 +572,35 @@ fn workspace_scan_detects_nested_conftest_hijack_and_shadow_modules() {
     ));
     let _ = std::fs::remove_dir_all(base.join("pytest"));
 
+    // Root-level stdlib/crypto shadow modules (e.g. `_hashlib.py`, `hmac.py`, `_json.py`,
+    // `ctypes/`) MUST fail closed, while nested package modules (`src/types.py`, `src/json.py`)
+    // remain cleanly allowed.
+    for root_shadow in ["_hashlib.py", "hmac.py", "_json.py", "signal.py"] {
+        std::fs::write(base.join(root_shadow), "x = 1\n").unwrap();
+        assert!(
+            workspace_shadows_python_assertion_api(&base, &cand_paths, &cand_map),
+            "expected workspace scanner to reject root stdlib shadow {root_shadow}"
+        );
+        let _ = std::fs::remove_file(base.join(root_shadow));
+    }
+    std::fs::create_dir_all(base.join("ctypes")).unwrap();
+    assert!(workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+    let _ = std::fs::remove_dir_all(base.join("ctypes"));
+
+    std::fs::write(base.join("src/types.py"), "class Item:\n    pass\n").unwrap();
+    std::fs::write(base.join("src/json.py"), "def fmt(x):\n    return str(x)\n").unwrap();
+    assert!(!workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+    let _ = std::fs::remove_file(base.join("src/types.py"));
+    let _ = std::fs::remove_file(base.join("src/json.py"));
+
     // Sourceless bytecode (.pyc/.pyo), __pycache__ bytecode, native extensions (.so/.pyd),
     // and zip/wheel archives MUST fail closed so precompiled code cannot bypass static scanning.
     for uninspectable in [

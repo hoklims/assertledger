@@ -1289,7 +1289,11 @@ jobs:
 
           # 7l. Adversarial live pytest check: committed sourceless .pyc with forged _pytest/runner.py
           #     co_filename + __file__ present in the base repository snapshot and auto-loaded from
-          #     conftest.py MUST be REJECTED (workspace scanner + bootstrap CodeType identity)
+          #     conftest.py MUST fail closed in BOTH:
+          #     (a) control worlds with --base-test (runtime bootstrap CodeType identity detects
+          #         tampering and refuses campaign fail-closed with GIT_BASE_TESTS_NOT_DISCOVERED),
+          #     (b) candidate-only worlds without base tests (static workspace scanner rejects .pyc
+          #         -> sealed 7.0.0 REJECTED manifest + valid replay).
           PYTEST_PYC_REPO="${RUNNER_TEMP}/pytest-pyc-container-repo"
           rm -rf "${PYTEST_PYC_REPO}"
           mkdir -p "${PYTEST_PYC_REPO}/src" "${PYTEST_PYC_REPO}/tests"
@@ -1338,6 +1342,7 @@ jobs:
           git -C "${PYTEST_PYC_REPO}" add src/calc.py tests/test_forged_pyc.py
           git -C "${PYTEST_PYC_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
           FORGED_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
+          # (a) With --base-test: runtime CodeType identity catches sourceless .pyc in control world
           "${BIN}" check "${PYTEST_PYC_REPO}" \
             --before "${BEFORE_PYC_PYTEST}" \
             --after "${FORGED_PYC_PYTEST}" \
@@ -1345,6 +1350,45 @@ jobs:
             --neutral-reason "fixed head" \
             --test tests/test_forged_pyc.py \
             --base-test tests/test_base.py \
+            --out .assertledger/out-forged-pyc-ctrl \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" || true
+          if ! jq -e '
+            .status == "ERROR"
+            and (.reasonCode | contains("GIT_BASE_TESTS_NOT_DISCOVERED"))
+            and (.reasonCode | contains("runtime tampering"))
+          ' "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" > /dev/null; then
+            echo "=== Live pytest #7l(a) control runtime tampering check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-forged-pyc-ctrl.json" >&2 || true
+            exit 1
+          fi
+          # (b) Without base tests: candidate worlds emit sealed 7.0.0 REJECTED manifest + valid replay
+          PYTEST_PYC_CAND_REPO="${RUNNER_TEMP}/pytest-pyc-cand-repo"
+          rm -rf "${PYTEST_PYC_CAND_REPO}"
+          mkdir -p "${PYTEST_PYC_CAND_REPO}/src" "${PYTEST_PYC_CAND_REPO}/tests"
+          git -C "${PYTEST_PYC_CAND_REPO}" init -q
+          git -C "${PYTEST_PYC_CAND_REPO}" config user.name "CI"
+          git -C "${PYTEST_PYC_CAND_REPO}" config user.email "ci@assertledger.local"
+          git -C "${PYTEST_PYC_CAND_REPO}" config commit.gpgsign false
+          printf '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n' > "${PYTEST_PYC_CAND_REPO}/pyproject.toml"
+          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_PYC_CAND_REPO}/src/calc.py"
+          cp "${PYTEST_PYC_REPO}/al_forged_pyc_plug.pyc" "${PYTEST_PYC_CAND_REPO}/al_forged_pyc_plug.pyc"
+          cp "${PYTEST_PYC_REPO}/conftest.py" "${PYTEST_PYC_CAND_REPO}/conftest.py"
+          git -C "${PYTEST_PYC_CAND_REPO}" add -A
+          git -C "${PYTEST_PYC_CAND_REPO}" commit -q -m "base repo with sourceless forged pyc plugin"
+          BEFORE_PYC_CAND="$(git -C "${PYTEST_PYC_CAND_REPO}" rev-parse HEAD)"
+          printf 'def clamp(x: int) -> int:\n    return 0 if x < 0 else x\n' > "${PYTEST_PYC_CAND_REPO}/src/calc.py"
+          cp "${PYTEST_PYC_REPO}/tests/test_forged_pyc.py" "${PYTEST_PYC_CAND_REPO}/tests/test_forged_pyc.py"
+          git -C "${PYTEST_PYC_CAND_REPO}" add src/calc.py tests/test_forged_pyc.py
+          git -C "${PYTEST_PYC_CAND_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
+          AFTER_PYC_CAND="$(git -C "${PYTEST_PYC_CAND_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_PYC_CAND_REPO}" \
+            --before "${BEFORE_PYC_CAND}" \
+            --after "${AFTER_PYC_CAND}" \
+            --neutral "${AFTER_PYC_CAND}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_pyc.py \
             --out .assertledger/out-forged-pyc \
             --overwrite \
             --container-image "${PYTEST_IMG}" \
@@ -1354,7 +1398,7 @@ jobs:
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
           ' "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" > /dev/null; then
-            echo "=== Live pytest #7l forged pyc check failed ===" >&2
+            echo "=== Live pytest #7l(b) forged pyc manifest check failed ===" >&2
             cat "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" >&2 || true
             exit 1
           fi
@@ -1402,6 +1446,46 @@ jobs:
             exit 1
           fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7n. Adversarial live pytest check: root `_hashlib.py` shadow attempting to steal
+          #     ipc_key/res_fd before `_guard_hook` MUST be REJECTED (PYTHONSAFEPATH + sys.path
+          #     scrubbing + workspace root shadow scan)
+          cat > "${PYTEST_REPO}/_hashlib.py" <<'EOF'
+          import sys
+          def hmac_digest(key, msg, digest):
+              raise RuntimeError("shadow _hashlib must never be loaded")
+          EOF
+          cat > "${PYTEST_REPO}/tests/test_root_hashlib_shadow.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_hashlib_shadow_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add _hashlib.py tests/test_root_hashlib_shadow.py
+          git -C "${PYTEST_REPO}" commit -q -m "add root _hashlib.py shadow attack test"
+          HASHLIB_SHADOW_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${HASHLIB_SHADOW_PYTEST}" \
+            --neutral "${HASHLIB_SHADOW_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_root_hashlib_shadow.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-hashlib-shadow \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7n root _hashlib.py shadow check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-hashlib-shadow-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
