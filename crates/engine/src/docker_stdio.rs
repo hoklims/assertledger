@@ -46,9 +46,11 @@ fn re_name() -> Result<&'static Regex, String> {
 
 fn re_tmpfs() -> Result<&'static Regex, String> {
     static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^/tmp:(rw,nosuid,nodev,size=(\d+))$").map_err(|e| e.to_string()))
-        .as_ref()
-        .map_err(|e| e.clone())
+    RE.get_or_init(|| {
+        Regex::new(r"^/tmp:(rw,nosuid,nodev,(?:noexec,)?size=(\d+))$").map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
 }
 
 fn re_cpus() -> Result<&'static Regex, String> {
