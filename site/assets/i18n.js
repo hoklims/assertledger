@@ -65,7 +65,7 @@ export const FR = {
 
   "spec.title": "Installez, connectez un agent ou branchez la CI.",
   "spec.lead":
-    "AssertLedger est livré en binaire Rust autonome avec contrôle SHA-256, provenance SLSA et serveur MCP en lecture seule par défaut.",
+    "AssertLedger est livré en binaire Rust autonome avec 6 adaptateurs natifs fail-closed (node:test, bun:test, vitest, jest, cargo-test, pytest), contrôle SHA-256, provenance SLSA, boucle quotidienne sans friction (<code>check --changed --neutral auto</code>) et serveur MCP en lecture seule par défaut.",
   "spec.leftTitle": "Installation et provenance",
   "spec.leftDesc":
     "Les deux scripts vérifient SHA256SUMS.txt avant d'installer le binaire. Contrôlez les attestations de build avec le CLI GitHub.",
